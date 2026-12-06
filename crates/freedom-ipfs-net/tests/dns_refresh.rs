@@ -55,6 +55,18 @@ struct Dns {
     queries: Arc<Mutex<Vec<(String, RecordType)>>>,
     held: Arc<Mutex<Held>>,
     socket: UdpSocket,
+    /// A scripted server's queries by message ID, and its answers.
+    script: Arc<Mutex<Script>>,
+}
+
+/// What a scripted server ([`Dns::scripted`]) was asked, each query's
+/// message ID and type in order (a retransmission keeps its ID; a new
+/// query has another), and, once it has sent its first answer, that
+/// query's ID and how many queries had come by then.
+#[derive(Default)]
+struct Script {
+    asked: Vec<(u16, RecordType)>,
+    first_answer: Option<(u16, usize)>,
 }
 
 #[derive(Default)]
@@ -139,17 +151,21 @@ impl Dns {
             queries,
             held,
             socket,
+            script: Arc::default(),
         }
     }
 
-    /// A server that answers each query as `reply` says, after its delay,
-    /// with its code, and for `NAME`'s A query with NOERROR, 127.0.0.1; or
-    /// never.
-    fn scripted(reply: impl Fn(RecordType) -> Reply + Send + 'static) -> Self {
+    /// A server that answers each query as `reply` says, given the
+    /// query's place among those it has received (0 for the first) and
+    /// its type: after its delay, with its code, and for `NAME`'s A query
+    /// with NOERROR, 127.0.0.1; or never.
+    fn scripted(reply: impl Fn(usize, RecordType) -> Reply + Send + 'static) -> Self {
         let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
         let addr = socket.local_addr().unwrap();
         let queries = Arc::new(Mutex::new(Vec::new()));
-        let (recorded, server) = (queries.clone(), socket.try_clone().unwrap());
+        let script = Arc::new(Mutex::new(Script::default()));
+        let (recorded, scripted, server) =
+            (queries.clone(), script.clone(), socket.try_clone().unwrap());
         std::thread::spawn(move || {
             let mut buffer = [0u8; 1500];
             loop {
@@ -164,7 +180,13 @@ impl Dns {
                 };
                 let name = query.name().to_ascii().trim_end_matches('.').to_string();
                 recorded.lock().unwrap().push((name, query.query_type()));
-                let Reply::After(delay, code) = reply(query.query_type()) else {
+                let id = request.metadata.id;
+                let index = {
+                    let mut script = scripted.lock().unwrap();
+                    script.asked.push((id, query.query_type()));
+                    script.asked.len() - 1
+                };
+                let Reply::After(delay, code) = reply(index, query.query_type()) else {
                     continue;
                 };
                 let mut response = Message::response(request.metadata.id, OpCode::Query);
@@ -180,10 +202,16 @@ impl Dns {
                     ));
                 }
                 let bytes = response.to_vec().unwrap();
-                let sender = server.try_clone().unwrap();
+                let (sender, answering) = (server.try_clone().unwrap(), scripted.clone());
                 std::thread::spawn(move || {
                     std::thread::sleep(delay);
+                    // Noted under the lock, so a query that comes after the
+                    // answer is listed after it.
+                    let mut script = answering.lock().unwrap();
                     let _ = sender.send_to(&bytes, from);
+                    if script.first_answer.is_none() {
+                        script.first_answer = Some((id, script.asked.len()));
+                    }
                 });
             }
         });
@@ -192,7 +220,26 @@ impl Dns {
             queries,
             held: Arc::new(Mutex::new(Held::default())),
             socket,
+            script,
         }
+    }
+
+    /// The type of the first query with a new message ID that came after
+    /// the first answer: a query the lookup made once the answered query
+    /// had ended. A retransmission of the answered query, and hickory's own
+    /// tries of it again, keep its ID.
+    fn asked_after_the_answer(&self) -> Option<RecordType> {
+        let script = self.script.lock().unwrap();
+        let (answered, count) = script.first_answer?;
+        script.asked[count..]
+            .iter()
+            .find(|(id, _)| *id != answered)
+            .map(|&(_, kind)| kind)
+    }
+
+    fn script(&self) -> String {
+        let script = self.script.lock().unwrap();
+        format!("{:?}, first answer {:?}", script.asked, script.first_answer)
     }
 
     /// Its configuration with the resolver's default timeouts, as a
@@ -203,14 +250,6 @@ impl Dns {
         assert_eq!(config.options().timeout, Duration::from_secs(5));
         assert_eq!(config.options().attempts, 2);
         config
-    }
-
-    fn asked_for(&self, name: &str, kind: RecordType) -> bool {
-        self.queries
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|(asked, of)| asked == name && *of == kind)
     }
 
     /// Its configuration, with `timeout` per lookup, as a host gives one.
@@ -663,10 +702,14 @@ async fn a_lookup_dropped_after_its_servers_stayed_silent_reads_the_configuratio
 }
 
 /// A server that answers, however slowly and with whatever error, was
-/// reached: a lookup whose A query it answers with NXDOMAIN or SERVFAIL
-/// after 4 s goes on (to AAAA, which it never answers, after an NXDOMAIN;
-/// to A again after a SERVFAIL, which hickory tries again) until its
-/// caller drops it at 10 s. Nothing reads the configuration.
+/// reached. It answers a lookup's first query (A) with NXDOMAIN or
+/// SERVFAIL after 4 s, and holds every later query unanswered. A then AAAA
+/// asks for AAAA once the A query has ended: at once after the NXDOMAIN;
+/// after the SERVFAIL, once hickory's two more tries of A (the same
+/// message, held) have timed out. When that AAAA query has come, the lookup
+/// heard the answer, is still under way (its AAAA held), and has run past
+/// the 3 s silence: its caller drops it then. Nothing reads the
+/// configuration.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_lookup_a_server_answered_with_an_error_reads_nothing_when_dropped() {
     let http = Listener::start(true);
@@ -676,8 +719,8 @@ async fn a_lookup_a_server_answered_with_an_error_reads_nothing_when_dropped() {
         let answering = answering.clone();
         let port = http.port;
         checks.push(tokio::spawn(async move {
-            let slow = Dns::scripted(move |kind| match kind {
-                RecordType::A => Reply::After(Duration::from_secs(4), code),
+            let slow = Dns::scripted(move |index, _| match index {
+                0 => Reply::After(Duration::from_secs(4), code),
                 _ => Reply::Never,
             });
             let system = System::new(slow.dns_with_default_timeouts());
@@ -685,22 +728,32 @@ async fn a_lookup_a_server_answered_with_an_error_reads_nothing_when_dropped() {
             let url = format!("http://{NAME}:{port}/");
             let network = network(&dns, std::slice::from_ref(&url));
             system.set(answering.dns_with_default_timeouts());
-            let client = network.http_client(ClientConfig::new(Duration::from_secs(10), 0));
+            // The test drops the request; the client's own deadline is far.
+            let client = network.http_client(ClientConfig::new(Duration::from_secs(60), 0));
             let started = Instant::now();
-            assert!(client.get(&url).send().await.is_err(), "{code}");
-            let took = started.elapsed();
+            let request = {
+                let request = client.get(&url);
+                tokio::spawn(async move { request.send().await })
+            };
             assert!(
-                took >= Duration::from_millis(9500),
-                "{code}: the caller dropped it: {took:?}"
+                wait_until(Duration::from_secs(30), || slow
+                    .asked_after_the_answer()
+                    .is_some())
+                .await,
+                "{code}: no new query after the answer: {}",
+                slow.script()
             );
-            assert!(slow.asked_for(NAME, RecordType::A), "{code}");
-            assert!(
-                slow.queries.lock().unwrap().len() >= 2,
-                "{code}: the lookup went on after the answer"
+            assert!(!request.is_finished(), "{code}: the lookup went on");
+            let ran = started.elapsed();
+            request.abort();
+            let _ = request.await;
+            assert!(ran >= Duration::from_secs(4), "{code}: dropped at {ran:?}");
+            assert_eq!(
+                slow.asked_after_the_answer(),
+                Some(RecordType::AAAA),
+                "{code}: {}",
+                slow.script()
             );
-            if code == ResponseCode::NXDomain {
-                assert!(slow.asked_for(NAME, RecordType::AAAA));
-            }
             tokio::time::sleep(Duration::from_millis(500)).await;
             assert_eq!(system.reads(), 1, "{code}");
             assert_eq!(dns.generation(), 0, "{code}");
@@ -717,7 +770,7 @@ async fn a_lookup_a_server_answered_with_an_error_reads_nothing_when_dropped() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_slow_server_that_answers_is_used_and_reads_nothing() {
     let http = Listener::start(true);
-    let slow = Dns::scripted(|kind| match kind {
+    let slow = Dns::scripted(|_, kind| match kind {
         RecordType::A => Reply::After(Duration::from_secs(4), ResponseCode::NoError),
         _ => Reply::Never,
     });
