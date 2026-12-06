@@ -33,7 +33,8 @@
 //!   read or parsed, or named no nameserver (what would be the fallback's
 //!   reason at the start). The current configuration is kept, and the
 //!   observer hears [`DnsEvent::Kept`] once, until a read gives one again
-//!   or fails for another reason. On Linux, that is a confined process
+//!   or fails for another reason; never for the reason the first read
+//!   failed for, which the host reports. On Linux, that is a confined process
 //!   whose `/etc/resolv.conf` was replaced by a rename (freedom-core design
 //!   0010).
 //! - **Otherwise** nothing changes.
@@ -201,6 +202,10 @@ impl SharedDns {
 
     fn build(reader: Option<Reader>, first: DnsConfig, timing: Timing, observer: Observer) -> Self {
         let (reads, _) = watch::channel(0);
+        // A first read with nothing to take is the fallback, which the host
+        // reports at the start: later reads failing for its reason aren't
+        // heard again.
+        let kept = unusable(&first);
         Self {
             inner: Arc::new(Shared {
                 reader,
@@ -215,7 +220,7 @@ impl SharedDns {
                     reading: false,
                     started: 0,
                     applied: 0,
-                    kept: None,
+                    kept,
                 }),
                 reads,
             }),
@@ -777,6 +782,27 @@ mod tests {
         );
     }
 
+    /// A first read that was the fallback is the host's to report: later
+    /// reads failing for the same reason aren't heard, another reason is.
+    #[test]
+    fn the_first_reads_reason_is_not_heard_again() {
+        let denied = DnsFallback::Unreadable("Permission denied (os error 13)".into());
+        let fake = Fake::new(DnsConfig::fallback(denied.clone()));
+        let dns = fake.dns(timing(NEVER, NEVER));
+        assert_eq!(dns.refresh(), Refresh::Kept(denied.clone()));
+        assert!(fake.events().is_empty());
+        let missing = DnsFallback::Unreadable("No such file or directory (os error 2)".into());
+        fake.set(DnsConfig::fallback(missing.clone()));
+        assert_eq!(dns.refresh(), Refresh::Kept(missing.clone()));
+        assert_eq!(fake.events(), [DnsEvent::Kept(missing)]);
+        // Readable at last: the fallback's servers are replaced.
+        fake.set(naming(&["192.0.2.1"]));
+        assert!(matches!(
+            dns.refresh(),
+            Refresh::Changed { generation: 1, .. }
+        ));
+    }
+
     #[test]
     fn a_fixed_configuration_is_never_read() {
         let dns = SharedDns::fixed(naming(&["192.0.2.1"]));
@@ -870,8 +896,29 @@ mod tests {
     /// on with the configuration it has; the read is still taken.
     #[tokio::test]
     async fn a_slow_read_holds_a_lookup_back_at_most_the_wait() {
-        let release = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
-        let held = release.clone();
+        /// Releases the held read when dropped, so a failed assertion ends
+        /// the test rather than leaving its runtime waiting for the read.
+        struct Release(Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>);
+
+        impl Release {
+            fn now(&self) {
+                let (lock, ready) = &*self.0;
+                *lock.lock().unwrap() = true;
+                ready.notify_all();
+            }
+        }
+
+        impl Drop for Release {
+            fn drop(&mut self) {
+                self.now();
+            }
+        }
+
+        let release = Release(Arc::new((
+            std::sync::Mutex::new(false),
+            std::sync::Condvar::new(),
+        )));
+        let held = release.0.clone();
         let first = Arc::new(AtomicUsize::new(0));
         let dns = SharedDns::following(
             move || {
@@ -893,9 +940,7 @@ mod tests {
         let waited = started.elapsed();
         assert!(waited >= READ_WAIT && waited < READ_WAIT * 3, "{waited:?}");
         assert_eq!(dns.generation(), 0);
-        let (lock, ready) = &*release;
-        *lock.lock().unwrap() = true;
-        ready.notify_all();
+        release.now();
         for _ in 0..100 {
             if dns.generation() == 1 {
                 break;
