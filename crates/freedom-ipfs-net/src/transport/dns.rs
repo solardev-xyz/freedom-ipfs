@@ -11,7 +11,8 @@
 //   [`crate::resolve::DnsConfig`] builds the resolver);
 // - a dial's lookups ask the network's configuration as it is at the
 //   dial's first lookup, which follows the system's
-//   ([`FollowingResolver`]), and one that reached no server tells it;
+//   ([`FollowingResolver`]), and one that reached no server, or that the
+//   dial dropped after its servers stayed silent, tells it;
 // - an answer with no address of the type asked for is an error, where
 //   libp2p-dns panics on one (`expect`), and a replaced component's index
 //   is never `expect`ed either;
@@ -215,9 +216,11 @@ where
                     let Some(current) = &picked else {
                         continue;
                     };
-                    match resolve(&name, &current.resolver).await {
+                    let watch = current.watch();
+                    let resolved = resolve(&name, &current.resolver).await;
+                    watch.ended(&resolved);
+                    match resolved {
                         Err(e) => {
-                            current.failed(&e);
                             // Record the resolution error.
                             dial_errors.push(Error::ResolveError(e));
                         }

@@ -14,11 +14,22 @@
 //!   read, and waits for it, at most [`READ_WAIT`], before it takes its
 //!   configuration. No lookup, no read: a process with no `direct`
 //!   instance at work reads nothing.
-//! - **After a lookup that reached no server:** a lookup whose every
-//!   server failed to connect or timed out ([`unreachable`]) starts a read
-//!   at once, at most one every [`Timing::failure_gap`] (5 s), and only if
-//!   the configuration it used is still the current one. That lookup has
-//!   failed already; the next one waits for the read.
+//! - **After a lookup that reached no server:** a lookup that heard no
+//!   response from any server ([`Watch`]) starts a read at once, at most
+//!   one every [`Timing::failure_gap`] (5 s), and only if the configuration
+//!   it used is still the current one:
+//!   - one that failed because every server it asked failed to connect or
+//!     timed out ([`unreachable`]);
+//!   - or one its caller dropped once it had run [`Timing::silence`] (3 s)
+//!     or longer. A caller's own deadline often ends a lookup before
+//!     hickory's do (5 s a try, and two more tries, by default): the
+//!     delegated routing request's 10 s, for one (freedom-core #629).
+//!
+//!   A response of any kind, from any of the resolver's servers while the
+//!   lookup ran, an NXDOMAIN or a SERVFAIL included, means the network
+//!   reaches them: no read. Hickory's timeouts stay as they are, so a slow
+//!   resolver that answers still answers. That lookup has ended already;
+//!   the next one waits for the read.
 //!
 //! It has no thread of its own: a read runs on the lookup's runtime's
 //! blocking pool. **Reads run one at a time,** a host's
@@ -60,7 +71,7 @@ use parking_lot::Mutex;
 use tokio::sync::watch;
 
 use super::{
-    DnsConfig, DnsFallback, DnsResolver, DnsSource, LookupError, LookupFuture, NameLookup,
+    DnsConfig, DnsFallback, DnsResolver, DnsSource, Heard, LookupError, LookupFuture, NameLookup,
 };
 
 /// How long since the last read before a lookup reads the system's
@@ -76,6 +87,12 @@ pub const FAILURE_REREAD_GAP: Duration = Duration::from_secs(5);
 /// the adapters' list: far less.
 pub const READ_WAIT: Duration = Duration::from_secs(1);
 
+/// How long a lookup its caller drops must have run, its servers silent,
+/// to count as one that reached no server: [`Timing`]'s default. Below the
+/// delegated routing request's 10 s, so its lookups count; long enough
+/// that a caller that gives up at once doesn't.
+pub const SILENCE: Duration = Duration::from_secs(3);
+
 /// When a [`SharedDns`] that follows a reader reads again.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Timing {
@@ -83,6 +100,9 @@ pub struct Timing {
     pub interval: Duration,
     /// The shortest time between two reads that lookup failures start.
     pub failure_gap: Duration,
+    /// A lookup dropped after this long, having heard no server, counts
+    /// as one that reached no server.
+    pub silence: Duration,
 }
 
 impl Default for Timing {
@@ -90,6 +110,7 @@ impl Default for Timing {
         Self {
             interval: REREAD_INTERVAL,
             failure_gap: FAILURE_REREAD_GAP,
+            silence: SILENCE,
         }
     }
 }
@@ -291,12 +312,22 @@ impl SharedDns {
     }
 
     /// A lookup over generation `generation`'s configuration failed with
-    /// `err`: if it reached no server ([`unreachable`]), that configuration
-    /// is still the current one, no read is under way, and the last read
-    /// failures started is [`Timing::failure_gap`] old, starts a read. The
-    /// lookup doesn't wait for it.
+    /// `err`, having heard no response ([`Watch`]): if that error is one
+    /// that reached no server ([`unreachable`]), as
+    /// [`SharedDns::reached_no_server`].
     pub(crate) fn lookup_failed(&self, generation: u64, err: &NetError) {
-        if self.inner.reader.is_none() || !unreachable(err) {
+        if unreachable(err) {
+            self.reached_no_server(generation);
+        }
+    }
+
+    /// A lookup over generation `generation`'s configuration reached no
+    /// server: if that configuration is still the current one, no read is
+    /// under way, and the last read failures started is
+    /// [`Timing::failure_gap`] old, starts a read. The lookup doesn't wait
+    /// for it.
+    pub(crate) fn reached_no_server(&self, generation: u64) {
+        if self.inner.reader.is_none() {
             return;
         }
         let read = {
@@ -473,10 +504,11 @@ enum Follow {
     Shared { dns: SharedDns, built: Mutex<Built> },
 }
 
-/// The resolver built over one generation's configuration.
+/// The resolver built over one generation's configuration, and the count
+/// of the responses its connections receive.
 struct Built {
     generation: u64,
-    resolver: Result<DnsResolver, String>,
+    resolver: Result<(DnsResolver, Heard), String>,
 }
 
 impl fmt::Debug for FollowingResolver {
@@ -492,18 +524,86 @@ impl fmt::Debug for FollowingResolver {
 }
 
 /// The resolver one lookup, or one dial's lookups, use, and the
-/// configuration's generation, to tell its [`SharedDns`] when one fails.
+/// configuration's generation, to tell its [`SharedDns`] when one reached
+/// no server ([`Picked::watch`]).
 pub(crate) struct Picked {
     pub(crate) resolver: DnsResolver,
-    from: Option<(SharedDns, u64)>,
+    from: Option<Following>,
+}
+
+/// What a [`Picked`] resolver over a [`SharedDns`] tells it.
+#[derive(Clone)]
+struct Following {
+    dns: SharedDns,
+    generation: u64,
+    heard: Heard,
 }
 
 impl Picked {
-    /// Tells the configuration a lookup through [`Picked::resolver`] failed
-    /// with `err` ([`SharedDns::lookup_failed`]).
-    pub(crate) fn failed(&self, err: &NetError) {
-        if let Some((dns, generation)) = &self.from {
-            dns.lookup_failed(*generation, err);
+    /// Watches one lookup through [`Picked::resolver`], which starts now:
+    /// [`Watch::ended`] once it ends, or dropped with it.
+    pub(crate) fn watch(&self) -> Watch {
+        Watch(self.from.clone().map(|from| Watched {
+            before: from.heard.count(),
+            started: Instant::now(),
+            from,
+        }))
+    }
+}
+
+/// One lookup through a [`Picked`] resolver over a [`SharedDns`], watched
+/// for whether it reached a server (see the module's documentation): if it
+/// heard no response, from any of the resolver's servers, while it ran,
+/// and it either failed for that ([`unreachable`]) or was dropped once it
+/// had run [`Timing::silence`] or longer, it tells its configuration
+/// ([`SharedDns::reached_no_server`]).
+///
+/// What a lookup heard is the resolver's count of responses
+/// ([`Heard`]), as it was when the lookup started and as it is when it
+/// ends: hickory shares connections, and a query in flight, among the
+/// lookups that want it, and tells a dropped lookup nothing.
+pub(crate) struct Watch(Option<Watched>);
+
+struct Watched {
+    from: Following,
+    before: u64,
+    started: Instant,
+}
+
+impl Watched {
+    /// No response came while the lookup ran.
+    fn silent(&self) -> bool {
+        self.from.heard.count() == self.before
+    }
+
+    fn reached_no_server(self) {
+        self.from.dns.reached_no_server(self.from.generation);
+    }
+}
+
+impl Watch {
+    /// The lookup ended with `result`.
+    pub(crate) fn ended<T>(mut self, result: &Result<T, NetError>) {
+        let Some(watched) = self.0.take() else {
+            return;
+        };
+        if let Err(err) = result {
+            if watched.silent() {
+                watched.from.dns.lookup_failed(watched.from.generation, err);
+            }
+        }
+    }
+}
+
+impl Drop for Watch {
+    /// The lookup was dropped before it ended: its caller gave up on it.
+    fn drop(&mut self) {
+        let Some(watched) = self.0.take() else {
+            return;
+        };
+        let silence = watched.from.dns.inner.timing.silence;
+        if watched.started.elapsed() >= silence && watched.silent() {
+            watched.reached_no_server();
         }
     }
 }
@@ -519,7 +619,7 @@ impl FollowingResolver {
     /// this crate builds without).
     pub(crate) fn new(dns: &SharedDns) -> Result<Self, NetError> {
         let (config, generation) = dns.snapshot();
-        let resolver = config.resolver()?;
+        let resolver = config.heard_resolver()?;
         Ok(Self(Arc::new(Follow::Shared {
             dns: dns.clone(),
             built: Mutex::new(Built {
@@ -549,7 +649,7 @@ impl FollowingResolver {
             if built.generation == generation {
                 built.resolver.clone()
             } else {
-                let fresh = config.resolver().map_err(|err| err.to_string());
+                let fresh = config.heard_resolver().map_err(|err| err.to_string());
                 // A lookup that raced a later change keeps its own.
                 if generation > built.generation {
                     *built = Built {
@@ -560,10 +660,16 @@ impl FollowingResolver {
                 fresh
             }
         };
-        resolver.map_err(NetError::Msg).map(|resolver| Picked {
-            resolver,
-            from: Some((dns.clone(), generation)),
-        })
+        resolver
+            .map_err(NetError::Msg)
+            .map(|(resolver, heard)| Picked {
+                resolver,
+                from: Some(Following {
+                    dns: dns.clone(),
+                    generation,
+                    heard,
+                }),
+            })
     }
 }
 
@@ -582,10 +688,9 @@ impl NameLookup for FollowingLookup {
                 .pick()
                 .await
                 .map_err(|err| LookupError(err.to_string()))?;
+            let watch = picked.watch();
             let result = picked.resolver.lookup_ip(name).await;
-            if let Err(err) = &result {
-                picked.failed(err);
-            }
+            watch.ended(&result);
             result
                 .map(|lookup| lookup.iter().collect())
                 .map_err(|err| LookupError(err.to_string()))
@@ -665,6 +770,7 @@ mod tests {
         Timing {
             interval,
             failure_gap,
+            silence: SILENCE,
         }
     }
 
@@ -1064,5 +1170,124 @@ mod tests {
             dns.current().servers()[0].ip(),
             IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2))
         );
+    }
+
+    /// A resolver over `dns`'s configuration now, picked as
+    /// [`FollowingResolver::pick`] picks one, and its count of responses.
+    fn picked(dns: &SharedDns) -> (Picked, Heard) {
+        let (config, generation) = dns.snapshot();
+        let (resolver, heard) = config.heard_resolver().unwrap();
+        let from = Following {
+            dns: dns.clone(),
+            generation,
+            heard: heard.clone(),
+        };
+        (
+            Picked {
+                resolver,
+                from: Some(from),
+            },
+            heard,
+        )
+    }
+
+    /// Never read on a timer, failures' reads `failure_gap` apart, and
+    /// `silence` for a dropped lookup.
+    fn silence(silence: Duration, failure_gap: Duration) -> Timing {
+        Timing {
+            interval: NEVER,
+            failure_gap,
+            silence,
+        }
+    }
+
+    fn nxdomain() -> NetError {
+        let query = hickory_resolver::proto::op::Query::query(
+            "absent.example.".parse().unwrap(),
+            hickory_resolver::proto::rr::RecordType::A,
+        );
+        NetError::from(hickory_resolver::net::NoRecords::new(
+            query,
+            hickory_resolver::proto::op::ResponseCode::NXDomain,
+        ))
+    }
+
+    /// A lookup its caller drops counts as one that reached no server only
+    /// if it ran the silence or longer and heard no response while it ran
+    /// (freedom-core #629): one dropped at once, and one a server answered
+    /// before it was dropped, read nothing. A response before it started
+    /// isn't one it heard.
+    #[tokio::test]
+    async fn a_dropped_lookup_reads_once_it_ran_the_silence_and_heard_nothing() {
+        let fake = Fake::new(naming(&["192.0.2.1"]));
+        let dns = fake.dns(silence(Duration::from_millis(200), NEVER));
+        let (picked, heard) = picked(&dns);
+        drop(picked.watch());
+        let watch = picked.watch();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        heard.response();
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        drop(watch);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(fake.reads(), 1, "neither read");
+
+        let watch = picked.watch();
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        drop(watch);
+        assert!(reads_reach(&fake, 2).await, "the silent one started a read");
+    }
+
+    /// A lookup that ends reads only if it failed for no server
+    /// ([`unreachable`]) and heard no response while it ran, and then at
+    /// once, however short it was: an answer, an error a server gave, and a
+    /// timeout after a response read nothing.
+    #[tokio::test]
+    async fn an_ended_lookup_reads_only_if_it_failed_for_no_server_and_heard_nothing() {
+        let fake = Fake::new(naming(&["192.0.2.1"]));
+        let dns = fake.dns(silence(Duration::ZERO, NEVER));
+        let (picked, heard) = picked(&dns);
+        picked.watch().ended(&Ok::<(), NetError>(()));
+        picked.watch().ended::<()>(&Err(nxdomain()));
+        picked.watch().ended::<()>(&Err(NetError::from("SERVFAIL")));
+        let watch = picked.watch();
+        heard.response();
+        watch.ended::<()>(&Err(timeout()));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(fake.reads(), 1, "none read");
+
+        picked.watch().ended::<()>(&Err(timeout()));
+        assert!(
+            reads_reach(&fake, 2).await,
+            "the silent failure started a read"
+        );
+    }
+
+    /// Drops start reads at most once per gap, failures with them, and a
+    /// drop on a configuration already replaced starts none.
+    #[tokio::test]
+    async fn drops_start_one_read_per_gap() {
+        let fake = Fake::new(naming(&["192.0.2.1"]));
+        let dns = fake.dns(silence(Duration::ZERO, Duration::from_millis(300)));
+        let (picked, _) = picked(&dns);
+        drop(picked.watch());
+        assert!(reads_reach(&fake, 2).await, "the drop started a read");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        for _ in 0..5 {
+            drop(picked.watch());
+        }
+        picked.watch().ended::<()>(&Err(timeout()));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(fake.reads(), 2, "within the gap, no other read");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        drop(picked.watch());
+        assert!(reads_reach(&fake, 3).await, "past the gap, one more");
+
+        fake.set(naming(&["192.0.2.2"]));
+        assert!(matches!(dns.refresh(), Refresh::Changed { .. }));
+        let reads = fake.reads();
+        tokio::time::sleep(Duration::from_millis(350)).await;
+        drop(picked.watch());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(fake.reads(), reads, "the old configuration's drop");
     }
 }
