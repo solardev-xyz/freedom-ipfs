@@ -60,13 +60,12 @@ struct Dns {
 }
 
 /// What a scripted server ([`Dns::scripted`]) was asked, each query's
-/// message ID and type in order (a retransmission keeps its ID; a new
-/// query has another), and, once it has sent its first answer, that
-/// query's ID and how many queries had come by then.
+/// message ID and type in order, and, once it has sent its first answer,
+/// that query's ID and type and how many queries had come by then.
 #[derive(Default)]
 struct Script {
     asked: Vec<(u16, RecordType)>,
-    first_answer: Option<(u16, usize)>,
+    first_answer: Option<(u16, RecordType, usize)>,
 }
 
 #[derive(Default)]
@@ -202,6 +201,7 @@ impl Dns {
                     ));
                 }
                 let bytes = response.to_vec().unwrap();
+                let kind = query.query_type();
                 let (sender, answering) = (server.try_clone().unwrap(), scripted.clone());
                 std::thread::spawn(move || {
                     std::thread::sleep(delay);
@@ -210,7 +210,7 @@ impl Dns {
                     let mut script = answering.lock().unwrap();
                     let _ = sender.send_to(&bytes, from);
                     if script.first_answer.is_none() {
-                        script.first_answer = Some((id, script.asked.len()));
+                        script.first_answer = Some((id, kind, script.asked.len()));
                     }
                 });
             }
@@ -224,16 +224,18 @@ impl Dns {
         }
     }
 
-    /// The type of the first query with a new message ID that came after
+    /// The type of the first query of another record type that came after
     /// the first answer: a query the lookup made once the answered query
     /// had ended. A retransmission of the answered query, and hickory's own
-    /// tries of it again, keep its ID.
+    /// tries of it again, keep its type. The type, not the message ID, tells
+    /// them apart: hickory picks each new query's ID at random, so the next
+    /// query may reuse the answered one's once that has ended.
     fn asked_after_the_answer(&self) -> Option<RecordType> {
         let script = self.script.lock().unwrap();
-        let (answered, count) = script.first_answer?;
+        let (_, answered, count) = script.first_answer?;
         script.asked[count..]
             .iter()
-            .find(|(id, _)| *id != answered)
+            .find(|&&(_, kind)| kind != answered)
             .map(|&(_, kind)| kind)
     }
 
