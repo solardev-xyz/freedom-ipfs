@@ -56,7 +56,9 @@ use std::fmt;
 use std::future::Future;
 use std::net::{IpAddr, Ipv6Addr, SocketAddr, SocketAddrV6};
 use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::task::{Context, Poll};
 
 use hickory_resolver::config::{
     ConnectionConfig, LookupIpStrategy, NameServerConfig, ProtocolConfig, ResolverConfig,
@@ -65,7 +67,8 @@ use hickory_resolver::config::{
 use hickory_resolver::net::runtime::TokioRuntimeProvider;
 use hickory_resolver::net::tcp::TcpClientStream;
 use hickory_resolver::net::udp::UdpClientStream;
-use hickory_resolver::net::NetError;
+use hickory_resolver::net::{DnsHandle, NetError};
+use hickory_resolver::proto::op::{DnsRequest, DnsResponse};
 use hickory_resolver::{ConnectionProvider, PoolContext, Resolver};
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 
@@ -77,7 +80,7 @@ mod shared;
 
 pub(crate) use shared::FollowingResolver;
 pub use shared::{
-    DnsEvent, Refresh, SharedDns, Timing, FAILURE_REREAD_GAP, READ_WAIT, REREAD_INTERVAL,
+    DnsEvent, Refresh, SharedDns, Timing, FAILURE_REREAD_GAP, READ_WAIT, REREAD_INTERVAL, SILENCE,
 };
 
 /// A boxed lookup in flight.
@@ -357,19 +360,53 @@ impl DnsConfig {
     /// A resolver over this configuration. Hickory's builder fails only
     /// for a TLS configuration, and this crate builds hickory without TLS.
     pub(crate) fn resolver(&self) -> Result<DnsResolver, NetError> {
+        self.heard_resolver().map(|(resolver, _)| resolver)
+    }
+
+    /// A resolver over this configuration, as [`DnsConfig::resolver`], and
+    /// the count of the responses its connections receive ([`Heard`]).
+    pub(crate) fn heard_resolver(&self) -> Result<(DnsResolver, Heard), NetError> {
+        let heard = Heard::default();
         let provider = Zoned {
             runtime: TokioRuntimeProvider::default(),
             zones: self.zones.clone(),
+            heard: heard.clone(),
         };
-        Resolver::builder_with_config(self.config.clone(), provider)
+        let resolver = Resolver::builder_with_config(self.config.clone(), provider)
             .with_options(self.options.clone())
-            .build()
+            .build()?;
+        Ok((resolver, heard))
     }
 }
 
 /// The resolver over a [`DnsConfig`]: hickory's, its connections through
 /// [`Zoned`].
 pub type DnsResolver = Resolver<Zoned>;
+
+/// How many responses one resolver's connections have received, from any
+/// of its servers: every DNS message a server sent back for a query, an
+/// answer, an NXDOMAIN, a SERVFAIL or a refusal alike. A connection that
+/// fails, a query that times out, and a message the connection discards
+/// (another ID, another source) count nothing. Clones share the count.
+///
+/// Hickory tells a lookup that was dropped nothing, and a lookup's
+/// queries share connections, and a query in flight, with other lookups'
+/// (its pool asks one query once for every lookup that wants it), so what
+/// one lookup heard is told from the count: a lookup that ends with it
+/// where it began heard no server ([`shared::Watch`]).
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Heard(Arc<AtomicU64>);
+
+impl Heard {
+    /// The responses so far.
+    pub(crate) fn count(&self) -> u64 {
+        self.0.load(Ordering::SeqCst)
+    }
+
+    fn response(&self) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+}
 
 /// The zone of `ip`, a link-local nameserver, in `zones`: the first one
 /// given for its address.
@@ -391,10 +428,14 @@ fn zone_of(zones: &[(Ipv6Addr, u32)], ip: IpAddr) -> Option<u32> {
 ///
 /// Its default knows no zone: hickory's connections, unchanged, as a
 /// resolver over a configuration without link-local servers (a test's) has.
+///
+/// Each connection counts the responses it receives ([`Hearing`]), for the
+/// resolver that asks through it.
 #[derive(Clone, Default)]
 pub struct Zoned {
     runtime: TokioRuntimeProvider,
     zones: Arc<[(Ipv6Addr, u32)]>,
+    heard: Heard,
 }
 
 impl Zoned {
@@ -409,19 +450,14 @@ impl Zoned {
             _ => None,
         }
     }
-}
 
-impl ConnectionProvider for Zoned {
-    type Conn = <TokioRuntimeProvider as ConnectionProvider>::Conn;
-    type FutureConn = <TokioRuntimeProvider as ConnectionProvider>::FutureConn;
-    type RuntimeProvider = TokioRuntimeProvider;
-
-    fn new_connection(
+    /// Hickory's connection to `ip`, or a zoned server's at its zone.
+    fn connection(
         &self,
         ip: IpAddr,
         config: &ConnectionConfig,
         cx: &PoolContext,
-    ) -> Result<Self::FutureConn, NetError> {
+    ) -> Result<<TokioRuntimeProvider as ConnectionProvider>::FutureConn, NetError> {
         let Some(remote) = self.zoned(ip, config.port) else {
             return self.runtime.new_connection(ip, config, cx);
         };
@@ -458,9 +494,83 @@ impl ConnectionProvider for Zoned {
             )),
         }
     }
+}
+
+/// Hickory's own connection, as [`Zoned`] gives one.
+type Connection = <TokioRuntimeProvider as ConnectionProvider>::Conn;
+
+impl ConnectionProvider for Zoned {
+    type Conn = Hearing<Connection>;
+    type FutureConn = Pin<Box<dyn Future<Output = Result<Self::Conn, NetError>> + Send>>;
+    type RuntimeProvider = TokioRuntimeProvider;
+
+    fn new_connection(
+        &self,
+        ip: IpAddr,
+        config: &ConnectionConfig,
+        cx: &PoolContext,
+    ) -> Result<Self::FutureConn, NetError> {
+        let connecting = self.connection(ip, config, cx)?;
+        let heard = self.heard.clone();
+        Ok(Box::pin(async move {
+            let conn = connecting.await?;
+            Ok(Hearing { conn, heard })
+        }))
+    }
 
     fn runtime_provider(&self) -> &TokioRuntimeProvider {
         &self.runtime
+    }
+}
+
+/// A connection that counts each response it receives, for its resolver:
+/// whatever the message says, it came from the server. A lookup that was
+/// dropped, or that failed, is told from that count whether any server
+/// answered while it ran ([`SharedDns`]).
+#[derive(Clone)]
+pub struct Hearing<C> {
+    conn: C,
+    heard: Heard,
+}
+
+impl<C: DnsHandle> DnsHandle for Hearing<C> {
+    type Response = HeardResponses<C::Response>;
+    type Runtime = C::Runtime;
+
+    fn is_verifying_dnssec(&self) -> bool {
+        self.conn.is_verifying_dnssec()
+    }
+
+    fn is_using_edns(&self) -> bool {
+        self.conn.is_using_edns()
+    }
+
+    fn send(&self, request: DnsRequest) -> Self::Response {
+        HeardResponses {
+            responses: self.conn.send(request),
+            heard: self.heard.clone(),
+        }
+    }
+}
+
+/// One query's responses through a [`Hearing`] connection, each counted.
+pub struct HeardResponses<S> {
+    responses: S,
+    heard: Heard,
+}
+
+impl<S> futures::Stream for HeardResponses<S>
+where
+    S: futures::Stream<Item = Result<DnsResponse, NetError>> + Unpin,
+{
+    type Item = Result<DnsResponse, NetError>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let polled = futures::Stream::poll_next(Pin::new(&mut self.responses), cx);
+        if let Poll::Ready(Some(Ok(_))) = &polled {
+            self.heard.response();
+        }
+        polled
     }
 }
 
@@ -1239,6 +1349,7 @@ mod tests {
         let zoned = Zoned {
             runtime: TokioRuntimeProvider::default(),
             zones: Arc::new([(link_local, 3), (link_local, 4)]),
+            heard: Heard::default(),
         };
         assert_eq!(
             zoned.zoned(IpAddr::V6(link_local), 53),
@@ -1440,6 +1551,87 @@ mod tests {
                 ("none.example.".to_string(), RecordType::AAAA, false),
             ]
         );
+    }
+
+    /// A resolver's connections count every response its server sends, an
+    /// answer, an NXDOMAIN and a SERVFAIL alike; a server that never
+    /// answers counts nothing, however often it is asked.
+    #[tokio::test]
+    async fn a_resolver_counts_every_response_and_no_silence() {
+        use hickory_resolver::proto::op::{Message, OpCode, ResponseCode};
+        use hickory_resolver::proto::rr::rdata::A;
+        use hickory_resolver::proto::rr::{RData, Record, RecordType};
+
+        let server = |answers: bool| {
+            let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            let port = socket.local_addr().unwrap().port();
+            let asked = Arc::new(AtomicUsize::new(0));
+            let counted = asked.clone();
+            std::thread::spawn(move || {
+                let mut buffer = [0u8; 1500];
+                while let Ok((len, from)) = socket.recv_from(&mut buffer) {
+                    let Ok(request) = Message::from_vec(&buffer[..len]) else {
+                        continue;
+                    };
+                    let Some(query) = request.queries.first().cloned() else {
+                        continue;
+                    };
+                    counted.fetch_add(1, Ordering::SeqCst);
+                    if !answers {
+                        continue;
+                    }
+                    let mut response = Message::response(request.metadata.id, OpCode::Query);
+                    response.add_query(query.clone());
+                    match query.name().to_ascii().as_str() {
+                        "here.example." if query.query_type() == RecordType::A => {
+                            response.add_answer(Record::from_rdata(
+                                query.name().clone(),
+                                60,
+                                RData::A(A::new(192, 0, 2, 1)),
+                            ));
+                        }
+                        "failing.example." => {
+                            response.metadata.response_code = ResponseCode::ServFail;
+                        }
+                        _ => response.metadata.response_code = ResponseCode::NXDomain,
+                    }
+                    let _ = socket.send_to(&response.to_vec().unwrap(), from);
+                }
+            });
+            let mut options = compatible_options();
+            options.timeout = std::time::Duration::from_millis(200);
+            options.attempts = 0;
+            let config = DnsConfig::custom(
+                ResolverConfig::from_parts(
+                    None,
+                    Vec::new(),
+                    vec![NameServerConfig::udp(std::net::Ipv4Addr::LOCALHOST.into())],
+                ),
+                options,
+            )
+            .with_port(port);
+            (config.heard_resolver().unwrap(), asked)
+        };
+
+        let ((resolver, heard), _) = server(true);
+        let mut before = heard.count();
+        assert_eq!(before, 0);
+        for (name, answered) in [
+            ("here.example.", true),
+            ("absent.example.", false),
+            ("failing.example.", false),
+        ] {
+            assert_eq!(resolver.lookup_ip(name).await.is_ok(), answered, "{name}");
+            assert!(heard.count() > before, "{name}");
+            before = heard.count();
+        }
+
+        let ((resolver, heard), asked) = server(false);
+        for _ in 0..2 {
+            assert!(resolver.lookup_ip("here.example.").await.is_err());
+        }
+        assert!(asked.load(Ordering::SeqCst) > 0);
+        assert_eq!(heard.count(), 0);
     }
 
     #[test]

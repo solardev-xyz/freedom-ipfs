@@ -3,15 +3,16 @@
 //! system's configuration makes reaches the gate's HTTP resolver and every
 //! transport's lookups, a lookup under way finishes on the configuration
 //! it started with, and a lookup that reaches no server reads the system's
-//! again, once. Every test here but the resolv.conf ones runs on Windows
-//! too, the system's own reader included.
+//! again, once: one that fails so, or one its caller drops after its
+//! servers stayed silent (freedom-core #629). Every test here but the
+//! resolv.conf ones runs on Windows too, the system's own reader included.
 
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::net::{SocketAddr, TcpListener, UdpSocket};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use freedom_ipfs_net::gate::{parse_url, ConfiguredTargets, Nat64State};
 use freedom_ipfs_net::resolve::compatible_options;
@@ -141,6 +142,77 @@ impl Dns {
         }
     }
 
+    /// A server that answers each query as `reply` says, after its delay,
+    /// with its code, and for `NAME`'s A query with NOERROR, 127.0.0.1; or
+    /// never.
+    fn scripted(reply: impl Fn(RecordType) -> Reply + Send + 'static) -> Self {
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let addr = socket.local_addr().unwrap();
+        let queries = Arc::new(Mutex::new(Vec::new()));
+        let (recorded, server) = (queries.clone(), socket.try_clone().unwrap());
+        std::thread::spawn(move || {
+            let mut buffer = [0u8; 1500];
+            loop {
+                let Ok((len, from)) = server.recv_from(&mut buffer) else {
+                    continue;
+                };
+                let Ok(request) = Message::from_vec(&buffer[..len]) else {
+                    continue;
+                };
+                let Some(query) = request.queries.first().cloned() else {
+                    continue;
+                };
+                let name = query.name().to_ascii().trim_end_matches('.').to_string();
+                recorded.lock().unwrap().push((name, query.query_type()));
+                let Reply::After(delay, code) = reply(query.query_type()) else {
+                    continue;
+                };
+                let mut response = Message::response(request.metadata.id, OpCode::Query);
+                response.metadata.recursion_desired = true;
+                response.metadata.recursion_available = true;
+                response.metadata.response_code = code;
+                response.add_query(query.clone());
+                if code == ResponseCode::NoError && query.query_type() == RecordType::A {
+                    response.add_answer(Record::from_rdata(
+                        query.name().clone(),
+                        60,
+                        RData::A(A::new(127, 0, 0, 1)),
+                    ));
+                }
+                let bytes = response.to_vec().unwrap();
+                let sender = server.try_clone().unwrap();
+                std::thread::spawn(move || {
+                    std::thread::sleep(delay);
+                    let _ = sender.send_to(&bytes, from);
+                });
+            }
+        });
+        Self {
+            addr,
+            queries,
+            held: Arc::new(Mutex::new(Held::default())),
+            socket,
+        }
+    }
+
+    /// Its configuration with the resolver's default timeouts, as a
+    /// resolv.conf with no `options` line gives them: 5 s a try, and two
+    /// more tries.
+    fn dns_with_default_timeouts(&self) -> DnsConfig {
+        let config = self.dns(Duration::from_secs(5));
+        assert_eq!(config.options().timeout, Duration::from_secs(5));
+        assert_eq!(config.options().attempts, 2);
+        config
+    }
+
+    fn asked_for(&self, name: &str, kind: RecordType) -> bool {
+        self.queries
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(asked, of)| asked == name && *of == kind)
+    }
+
     /// Its configuration, with `timeout` per lookup, as a host gives one.
     fn dns(&self, timeout: Duration) -> DnsConfig {
         let mut server = NameServerConfig::udp_and_tcp(self.addr.ip());
@@ -175,6 +247,13 @@ impl Dns {
             let _ = self.socket.send_to(&bytes, to);
         }
     }
+}
+
+/// How a scripted server answers one query.
+#[derive(Clone, Copy)]
+enum Reply {
+    After(Duration, ResponseCode),
+    Never,
 }
 
 /// The answers both fixture servers give: `NAME` and `HELD` on loopback,
@@ -348,6 +427,7 @@ async fn a_change_reaches_every_lookup_and_one_under_way_finishes_where_it_began
     let dns = system.follow(Timing {
         interval: Duration::ZERO,
         failure_gap: NEVER,
+        ..Timing::default()
     });
     let network = network(
         &dns,
@@ -438,6 +518,7 @@ async fn a_lookup_that_reaches_no_server_reads_the_configuration_again() {
     let dns = system.follow(Timing {
         interval: NEVER,
         failure_gap: NEVER,
+        ..Timing::default()
     });
     let network = network(&dns, &[format!("http://{NAME}:{}/", http.port)]);
     let client = network.http_client(ClientConfig::new(Duration::from_secs(10), 0));
@@ -474,6 +555,7 @@ async fn a_dial_that_reaches_no_server_reads_the_configuration_again() {
         let dns = system.follow(Timing {
             interval: NEVER,
             failure_gap: NEVER,
+            ..Timing::default()
         });
         let network = network(&dns, &[format!("http://127.0.0.1:{}/", canary.port)]);
         let mut dht = Transports::new(&network).dht(&keypair).unwrap();
@@ -502,6 +584,7 @@ async fn failures_read_once_per_gap_and_never_loop() {
     let dns = system.follow(Timing {
         interval: NEVER,
         failure_gap: NEVER,
+        ..Timing::default()
     });
     let network = network(&dns, &[format!("http://{NAME}:{}/", http.port)]);
     let client = network.http_client(ClientConfig::new(Duration::from_secs(10), 0));
@@ -516,6 +599,202 @@ async fn failures_read_once_per_gap_and_never_loop() {
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert_eq!(system.reads(), 2, "one read for every failure in the gap");
     assert_eq!(dns.generation(), 0);
+}
+
+/// The default timing, but no read on a timer.
+fn on_failures_alone() -> Timing {
+    Timing {
+        interval: NEVER,
+        ..Timing::default()
+    }
+}
+
+/// freedom-core #629: with the resolver's default timeouts, a lookup
+/// through a silent server outlives a caller's 10 s (the delegated routing
+/// request's), and the caller drops it before it fails. Dropped then, its
+/// servers silent past the silence (3 s), it reads the configuration
+/// again, and the next lookup takes what it read. A caller that gives up
+/// within the silence reads nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lookup_dropped_after_its_servers_stayed_silent_reads_the_configuration_again() {
+    let http = Listener::start(true);
+    let silent = Dns::silent();
+    let answering = Dns::start(answers(0), &[]);
+    let system = System::new(silent.dns_with_default_timeouts());
+    let dns = system.follow(on_failures_alone());
+    let url = format!("http://{NAME}:{}/", http.port);
+    let network = network(&dns, std::slice::from_ref(&url));
+    system.set(answering.dns_with_default_timeouts());
+
+    let quick = network.http_client(ClientConfig::new(Duration::from_secs(1), 0));
+    assert!(quick.get(&url).send().await.is_err());
+    assert!(silent.asked(NAME) > 0);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(system.reads(), 1, "a lookup dropped within the silence");
+
+    let client = network.http_client(ClientConfig::new(Duration::from_secs(10), 0));
+    let started = Instant::now();
+    let request = {
+        let request = client.get(&url);
+        tokio::spawn(async move { request.send().await })
+    };
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_eq!(
+        system.reads(),
+        1,
+        "past the silence, the lookup is still under way"
+    );
+    assert!(request.await.unwrap().is_err());
+    let took = started.elapsed();
+    assert!(
+        took >= Duration::from_millis(9500) && took < Duration::from_secs(13),
+        "the caller dropped it: {took:?}"
+    );
+    assert!(
+        wait_until(Duration::from_secs(2), || dns.generation() == 1).await,
+        "the dropped lookup read the configuration again"
+    );
+    assert_eq!(system.reads(), 2);
+    assert_eq!(
+        client.get(&url).send().await.unwrap().status().as_u16(),
+        200
+    );
+    assert!(answering.asked(NAME) > 0);
+}
+
+/// A server that answers, however slowly and with whatever error, was
+/// reached: a lookup whose A query it answers with NXDOMAIN or SERVFAIL
+/// after 4 s goes on (to AAAA, which it never answers, after an NXDOMAIN;
+/// to A again after a SERVFAIL, which hickory tries again) until its
+/// caller drops it at 10 s. Nothing reads the configuration.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lookup_a_server_answered_with_an_error_reads_nothing_when_dropped() {
+    let http = Listener::start(true);
+    let answering = Arc::new(Dns::start(answers(0), &[]));
+    let mut checks = Vec::new();
+    for code in [ResponseCode::NXDomain, ResponseCode::ServFail] {
+        let answering = answering.clone();
+        let port = http.port;
+        checks.push(tokio::spawn(async move {
+            let slow = Dns::scripted(move |kind| match kind {
+                RecordType::A => Reply::After(Duration::from_secs(4), code),
+                _ => Reply::Never,
+            });
+            let system = System::new(slow.dns_with_default_timeouts());
+            let dns = system.follow(on_failures_alone());
+            let url = format!("http://{NAME}:{port}/");
+            let network = network(&dns, std::slice::from_ref(&url));
+            system.set(answering.dns_with_default_timeouts());
+            let client = network.http_client(ClientConfig::new(Duration::from_secs(10), 0));
+            let started = Instant::now();
+            assert!(client.get(&url).send().await.is_err(), "{code}");
+            let took = started.elapsed();
+            assert!(
+                took >= Duration::from_millis(9500),
+                "{code}: the caller dropped it: {took:?}"
+            );
+            assert!(slow.asked_for(NAME, RecordType::A), "{code}");
+            assert!(
+                slow.queries.lock().unwrap().len() >= 2,
+                "{code}: the lookup went on after the answer"
+            );
+            if code == ResponseCode::NXDomain {
+                assert!(slow.asked_for(NAME, RecordType::AAAA));
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            assert_eq!(system.reads(), 1, "{code}");
+            assert_eq!(dns.generation(), 0, "{code}");
+        }));
+    }
+    for check in checks {
+        check.await.unwrap();
+    }
+}
+
+/// A slow resolver still works: one that answers after 4 s, within
+/// hickory's default 5 s, gives the answer the request uses, and nothing
+/// reads the configuration.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_slow_server_that_answers_is_used_and_reads_nothing() {
+    let http = Listener::start(true);
+    let slow = Dns::scripted(|kind| match kind {
+        RecordType::A => Reply::After(Duration::from_secs(4), ResponseCode::NoError),
+        _ => Reply::Never,
+    });
+    let system = System::new(slow.dns_with_default_timeouts());
+    let dns = system.follow(on_failures_alone());
+    let url = format!("http://{NAME}:{}/", http.port);
+    let network = network(&dns, std::slice::from_ref(&url));
+    let client = network.http_client(ClientConfig::new(Duration::from_secs(10), 0));
+    let started = Instant::now();
+    let response = client.get(&url).send().await.unwrap();
+    assert_eq!(response.status().as_u16(), 200);
+    assert!(started.elapsed() >= Duration::from_secs(4));
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(system.reads(), 1);
+}
+
+/// Lookups dropped one after another past the silence read once per gap
+/// (5 s): four dropped 1 s apart read once, and one dropped past the gap
+/// reads again. The configuration doesn't change, so only the gap holds
+/// them back.
+#[tokio::test(flavor = "multi_thread")]
+async fn drops_read_once_per_gap() {
+    let http = Listener::start(true);
+    let silent = Dns::silent();
+    let system = System::new(silent.dns_with_default_timeouts());
+    let dns = system.follow(on_failures_alone());
+    let url = format!("http://{NAME}:{}/", http.port);
+    let network = network(&dns, std::slice::from_ref(&url));
+    let client = network.http_client(ClientConfig::new(Duration::from_millis(3500), 0));
+    let started = Instant::now();
+    let mut requests = Vec::new();
+    for _ in 0..4 {
+        let request = client.get(&url);
+        requests.push(tokio::spawn(async move { request.send().await }));
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    for request in requests {
+        assert!(request.await.unwrap().is_err());
+    }
+    assert!(started.elapsed() < Duration::from_secs(8), "within one gap");
+    assert_eq!(system.reads(), 2, "one read for four drops");
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(client.get(&url).send().await.is_err());
+    assert!(wait_until(Duration::from_secs(2), || system.reads() == 3).await);
+    assert_eq!(dns.generation(), 0);
+}
+
+/// So does a libp2p dial whose lookup the dial drops after its servers
+/// stayed silent: a `/dns4` name through the DHT's DNS layer, and a
+/// `/dnsaddr` through the outer gate's expansion, each dial given up after
+/// 4 s. The next dial takes what was read.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dial_dropped_after_its_servers_stayed_silent_reads_the_configuration_again() {
+    let canary = Listener::start(false);
+    let silent = Dns::silent();
+    let answering = Dns::start(answers(canary.port), &[]);
+    let keypair = Keypair::generate_ed25519();
+    for addr in [
+        format!("/dns4/{NAME}/tcp/{}/p2p/{PEER}", canary.port),
+        format!("/dnsaddr/{DNSADDR}/p2p/{PEER}"),
+    ] {
+        let system = System::new(silent.dns_with_default_timeouts());
+        let dns = system.follow(on_failures_alone());
+        let network = network(&dns, &[format!("http://127.0.0.1:{}/", canary.port)]);
+        let mut dht = Transports::new(&network).dht(&keypair).unwrap();
+        system.set(answering.dns_with_default_timeouts());
+        assert!(!dial_reaches(&mut dht, &addr, &canary, Duration::from_secs(4)).await);
+        assert!(
+            wait_until(Duration::from_secs(2), || dns.generation() == 1).await,
+            "{addr}: the dropped lookup read the configuration again"
+        );
+        assert_eq!(system.reads(), 2, "{addr}");
+        assert!(
+            dial_reaches(&mut dht, &addr, &canary, Duration::from_secs(5)).await,
+            "{addr}"
+        );
+    }
 }
 
 /// The system's own reader (on Unix, `/etc/resolv.conf`; on Windows, the

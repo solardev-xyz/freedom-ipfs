@@ -485,14 +485,15 @@ where
         let Some(current) = &picked else {
             continue;
         };
-        let records = match current
+        let watch = current.watch();
+        let looked_up = current
             .resolver
             .txt_lookup(format!("_dnsaddr.{name}"))
-            .await
-        {
+            .await;
+        watch.ended(&looked_up);
+        let records = match looked_up {
             Ok(records) => records,
             Err(err) => {
-                current.failed(&err);
                 refusals.push(err.to_string());
                 continue;
             }
