@@ -71,7 +71,7 @@ use crate::capability::{NetworkCapability, Revoked};
 use crate::dial::{DialPolicy, DialRefusal};
 use crate::gate::{classify_host, AddressRefusal, OnionHost};
 use crate::policy::{Mode, Network};
-use crate::resolve::{DnsConfig, DnsResolver};
+use crate::resolve::{DnsConfig, DnsResolver, FollowingResolver, SharedDns};
 
 /// The most TXT lookups one `/dnsaddr` dial makes, nested ones included:
 /// libp2p-dns's own bound.
@@ -94,7 +94,7 @@ enum Layer {
         policy: DialPolicy,
         /// Expands `/dnsaddr` here, under the gate, rather than in the DNS
         /// layer below.
-        dnsaddr: Option<Box<DnsResolver>>,
+        dnsaddr: Option<FollowingResolver>,
     },
     Inner {
         policy: DialPolicy,
@@ -134,12 +134,28 @@ impl<T> Gated<T> {
         policy: DialPolicy,
         resolver: DnsResolver,
     ) -> Self {
+        Self::outer_following_dnsaddr(
+            inner,
+            capability,
+            policy,
+            FollowingResolver::fixed(resolver),
+        )
+    }
+
+    /// The same, each `/dnsaddr` dial resolving through the configuration
+    /// `resolver` follows as it is when the dial's first lookup starts.
+    pub(crate) fn outer_following_dnsaddr(
+        inner: T,
+        capability: NetworkCapability,
+        policy: DialPolicy,
+        resolver: FollowingResolver,
+    ) -> Self {
         Self {
             inner: Arc::new(Mutex::new(inner)),
             layer: Layer::Outer {
                 capability,
                 policy,
-                dnsaddr: Some(Box::new(resolver)),
+                dnsaddr: Some(resolver),
             },
         }
     }
@@ -243,7 +259,7 @@ where
                 };
                 let dial: GatedDial<T> = match dnsaddr {
                     Some(resolver) if is_dnsaddr(&addr) => {
-                        dial_dnsaddr(self.inner.clone(), *resolver, policy, addr, opts).boxed()
+                        dial_dnsaddr(self.inner.clone(), resolver, policy, addr, opts).boxed()
                     }
                     _ => self
                         .inner
@@ -410,10 +426,11 @@ fn is_dnsaddr(addr: &Multiaddr) -> bool {
 /// libp2p-dns matches it) is classified whole before it goes on; nested
 /// `/dnsaddr` records are expanded the same way; every other is dialed
 /// through the layers below, which resolve its names and check its
-/// addresses, until one connects.
+/// addresses, until one connects. Every TXT lookup of one dial asks the
+/// configuration `resolver` follows as it was at the first.
 async fn dial_dnsaddr<T>(
     inner: Arc<Mutex<T>>,
-    resolver: DnsResolver,
+    resolver: FollowingResolver,
     policy: DialPolicy,
     addr: Multiaddr,
     opts: DialOpts,
@@ -428,6 +445,7 @@ where
     let mut attempts = 0usize;
     let mut last_error = None;
     let mut refusals = Vec::new();
+    let mut picked = None;
     while let Some(addr) = unresolved.pop() {
         let Some(Protocol::Dnsaddr(name)) = addr.iter().next() else {
             if attempts == MAX_DIAL_ATTEMPTS {
@@ -455,9 +473,26 @@ where
         }
         lookups += 1;
         let suffix: Multiaddr = addr.iter().skip(1).collect();
-        let records = match resolver.txt_lookup(format!("_dnsaddr.{name}")).await {
+        if picked.is_none() {
+            match resolver.pick().await {
+                Ok(resolver) => picked = Some(resolver),
+                Err(err) => {
+                    refusals.push(err.to_string());
+                    continue;
+                }
+            }
+        }
+        let Some(current) = &picked else {
+            continue;
+        };
+        let records = match current
+            .resolver
+            .txt_lookup(format!("_dnsaddr.{name}"))
+            .await
+        {
             Ok(records) => records,
             Err(err) => {
+                current.failed(&err);
                 refusals.push(err.to_string());
                 continue;
             }
@@ -500,7 +535,7 @@ where
 #[derive(Clone, Debug)]
 pub struct Transports {
     network: Network,
-    dns: DnsConfig,
+    dns: SharedDns,
 }
 
 /// Why a transport couldn't be built: a security upgrade refused the
@@ -513,21 +548,24 @@ pub type SwarmTransport = Boxed<(PeerId, StreamMuxerBox)>;
 impl Transports {
     /// `network`'s transports. Under `direct`, the DNS layer and the
     /// `/dnsaddr` expansion ask the network's DNS configuration
-    /// ([`Network::dns`]), as its HTTP clients' resolver does; under the
-    /// legacy policy, Cloudflare's resolvers, as the crates' swarms did
-    /// before. `socks5`'s transports have no DNS layer: names go to the
-    /// proxy.
+    /// ([`Network::shared_dns`]) as it is when each dial's first lookup
+    /// starts, as its HTTP clients' resolver does; under the legacy policy,
+    /// Cloudflare's resolvers, as the crates' swarms did before. `socks5`'s
+    /// transports have no DNS layer: names go to the proxy.
     pub fn new(network: &Network) -> Self {
         Self {
             network: network.clone(),
-            dns: network.dns().cloned().unwrap_or_else(DnsConfig::cloudflare),
+            dns: network
+                .shared_dns()
+                .cloned()
+                .unwrap_or_else(|| SharedDns::fixed(DnsConfig::cloudflare())),
         }
     }
 
     /// The same, with the DNS layer asking `dns`: tests.
     #[doc(hidden)]
     pub fn with_dns(mut self, dns: ResolverConfig) -> Self {
-        self.dns = DnsConfig::as_given(dns);
+        self.dns = SharedDns::fixed(DnsConfig::as_given(dns));
         self
     }
 
@@ -535,12 +573,15 @@ impl Transports {
         &self.network
     }
 
-    fn resolver(&self) -> Result<DnsResolver, TransportBuildError> {
-        Ok(self.dns.resolver()?)
+    /// A resolver of its own over the network's configuration, following
+    /// it: one per DNS layer and per `/dnsaddr` expansion, each with its
+    /// own cache, as before.
+    fn resolver(&self) -> Result<FollowingResolver, TransportBuildError> {
+        Ok(FollowingResolver::new(&self.dns)?)
     }
 
     fn dns<T>(&self, inner: T) -> Result<dns::Transport<T>, TransportBuildError> {
-        Ok(dns::Transport::new(inner, self.resolver()?))
+        Ok(dns::Transport::following(inner, self.resolver()?))
     }
 
     fn gated(&self) -> bool {
@@ -599,7 +640,7 @@ impl Transports {
         let capability = self.network.capability().clone();
         let policy = self.network.dial_policy();
         Ok(if expand_dnsaddr && self.gated() {
-            Gated::outer_expanding_dnsaddr(inner, capability, policy, self.resolver()?)
+            Gated::outer_following_dnsaddr(inner, capability, policy, self.resolver()?)
         } else {
             Gated::outer(inner, capability, policy)
         })

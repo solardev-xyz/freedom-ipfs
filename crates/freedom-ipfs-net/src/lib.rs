@@ -19,7 +19,8 @@
 //! - [`resolve`]: the gate's resolver, under `direct` with checked
 //!   addresses, and the one DNS configuration a `direct` network's own
 //!   lookups use ([`DnsConfig`]): the system's, or a reported fallback,
-//!   every name looked up exactly as written.
+//!   every name looked up exactly as written, which follows the system's
+//!   while the network runs ([`SharedDns`]).
 //! - [`dial`]: the gate where candidates are chosen and addresses expanded
 //!   ([`DialPolicy`]), and the transports a policy's dials can use
 //!   ([`TransportPolicy`]).
@@ -52,4 +53,4 @@ pub use policy::{
     Addresses, Direct, Mode, Nat64Handle, Nat64Publisher, Network, NetworkError, NetworkPolicy,
     Socks5,
 };
-pub use resolve::{DnsConfig, DnsFallback, DnsSource};
+pub use resolve::{DnsConfig, DnsEvent, DnsFallback, DnsSource, Refresh, SharedDns, Timing};

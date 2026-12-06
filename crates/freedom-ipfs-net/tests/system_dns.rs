@@ -224,8 +224,8 @@ async fn one_dns_configuration_serves_http_and_every_transport() {
     )
     .unwrap();
     assert_eq!(
-        network.dns().map(DnsConfig::source),
-        Some(&DnsSource::Custom)
+        network.dns().map(|dns| dns.source().clone()),
+        Some(DnsSource::Custom)
     );
 
     let client = network.http_client(ClientConfig::new(Duration::from_secs(5), 0));
@@ -685,7 +685,7 @@ mod resolv_conf {
             .unwrap();
             assert!(
                 matches!(
-                    network.dns().map(DnsConfig::source),
+                    network.dns().map(|dns| dns.source().clone()),
                     Some(DnsSource::Fallback(DnsFallback::Unparseable(_)))
                 ),
                 "{name}"

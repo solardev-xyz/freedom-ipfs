@@ -47,8 +47,10 @@ thiserror.workspace = true
 tower-layer = "0.3"
 tower-service = "0.3"
 # The watch channel behind NAT64 discovery's state, and the operation's
-# deadline while it waits for discovery.
-tokio = { version = "1", default-features = false, features = ["sync", "time"] }
+# deadline while it waits for discovery; the blocking pool a lookup reads
+# the system's DNS configuration again on (`resolve::SharedDns`), which
+# hickory's own `tokio` feature brings already.
+tokio = { version = "1", default-features = false, features = ["sync", "time", "rt"] }
 # WHATWG host and URL parsing: the rules reqwest's URLs follow.
 url.workspace = true
 # The DNS layer's debug and trace events (`transport::dns`), as libp2p-dns

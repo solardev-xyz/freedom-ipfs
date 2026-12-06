@@ -94,6 +94,33 @@ jobs:
           FREEDOM_IPFS_REQUIRE_PRIVATE_NET: "1"
         run: cargo test --workspace --all-features --locked
 
+  # The DNS configuration that follows the system's (freedom-core #616)
+  # on Windows, where a laptop moving between networks first showed why it
+  # must: its fake-reader tests, and the system's own reader (hickory's,
+  # over the adapters' servers) read twice.
+  test-windows-dns:
+    name: cargo test (Windows, freedom-ipfs-net's DNS configuration)
+    runs-on: windows-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v6
+
+      - name: Show toolchain
+        run: |
+          rustup show
+          cargo --version
+          rustc --version
+
+      - name: Cache Cargo registry and target
+        uses: Swatinem/rust-cache@v2
+
+      - name: Test the DNS configuration
+        run: |
+          cargo test -p freedom-ipfs-net --all-features --locked --test dns_refresh
+          cargo test -p freedom-ipfs-net --all-features --locked --lib resolve::shared
+
   clippy:
     name: cargo clippy (freedom-ipfs-net, freedom-ipfs-addr, freedom-ipfs-socks, freedom-ipfs-store, freedom-ipfs-core)
     runs-on: ubuntu-latest
