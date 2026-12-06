@@ -11,7 +11,7 @@ use crate::capability::NetworkCapability;
 use crate::dial::{DialPolicy, TransportPolicy};
 use crate::gate::{ConfiguredTargets, Nat64State, Refusal};
 use crate::http::{ClientConfig, HttpClient};
-use crate::resolve::{DnsConfig, NameLookup};
+use crate::resolve::{DnsConfig, NameLookup, SharedDns};
 
 /// What a node's network may do.
 ///
@@ -242,8 +242,9 @@ struct Inner {
     capability: NetworkCapability,
     /// The gate's resolver's lookups, under `direct` with checked addresses.
     lookup: Option<Arc<dyn NameLookup>>,
-    /// The DNS configuration of the network's own lookups, under `direct`.
-    dns: Option<DnsConfig>,
+    /// The DNS configuration of the network's own lookups, under `direct`:
+    /// the process's, which follows the system's, or a fixed one.
+    dns: Option<SharedDns>,
     /// The SOCKS5 client every request through the proxy goes by, under
     /// `socks5`: one per network.
     #[cfg(feature = "socks")]
@@ -261,27 +262,39 @@ impl Network {
     /// with checked addresses, and the libp2p transports' DNS layer's) use
     /// one DNS configuration, read here: the system's, or Cloudflare's
     /// resolvers only where it can't be read or parsed ([`Network::dns`]
-    /// says which, and why). Under `socks5` the gate's resolver asks the
+    /// says which, and why). It follows the system's while the network
+    /// runs ([`SharedDns::system`]), for this network alone: a host with
+    /// several networks shares one ([`Network::with_shared_dns`]). Under
+    /// `socks5` the gate's resolver asks the
     /// proxy (`RESOLVE`), and every stream carries the network's own SOCKS5
     /// credentials (design 0007, "Stream isolation"), made here from the
     /// operating system's randomness: if that fails, so does this.
     pub fn new(policy: NetworkPolicy) -> Result<Self, NetworkError> {
-        let dns = is_direct(&policy).then(DnsConfig::system);
+        let dns = is_direct(&policy).then(SharedDns::system);
         Self::with_dns_config(policy, dns)
     }
 
-    /// The network for `policy`, its own lookups under `direct` over `dns`
-    /// instead of the system's configuration: a host that brings its own,
-    /// or a test's fixture server. Under the legacy policy and `socks5`,
-    /// `dns` is unused, as [`Network::new`] reads none there.
+    /// The network for `policy`, its own lookups under `direct` over `dns`,
+    /// fixed, instead of the system's configuration: a host that brings its
+    /// own, or a test's fixture server. Under the legacy policy and
+    /// `socks5`, `dns` is unused, as [`Network::new`] reads none there.
     pub fn with_dns(policy: NetworkPolicy, dns: DnsConfig) -> Result<Self, NetworkError> {
+        let dns = is_direct(&policy).then(|| SharedDns::fixed(dns));
+        Self::with_dns_config(policy, dns)
+    }
+
+    /// The network for `policy`, its own lookups under `direct` over `dns`:
+    /// the process's one configuration, which every network it builds
+    /// shares, so a change the system makes reaches them all (freedom-core
+    /// #616). Under the legacy policy and `socks5`, `dns` is unused.
+    pub fn with_shared_dns(policy: NetworkPolicy, dns: SharedDns) -> Result<Self, NetworkError> {
         let dns = is_direct(&policy).then_some(dns);
         Self::with_dns_config(policy, dns)
     }
 
     fn with_dns_config(
         policy: NetworkPolicy,
-        dns: Option<DnsConfig>,
+        dns: Option<SharedDns>,
     ) -> Result<Self, NetworkError> {
         let lookup = match policy.mode() {
             Mode::Legacy => None,
@@ -292,7 +305,7 @@ impl Network {
             Mode::Direct(Direct {
                 addresses: Addresses::Checked(_),
                 ..
-            }) => dns.as_ref().map(DnsConfig::lookup),
+            }) => dns.as_ref().map(SharedDns::lookup),
             // Its lookups are `RESOLVE`'s, through the network's SOCKS
             // client.
             #[cfg(feature = "socks")]
@@ -306,14 +319,14 @@ impl Network {
     /// The network for `policy` with the gate's resolver asking `lookup`:
     /// tests, and hosts that bring their own resolver. Under `direct`, the
     /// transports' DNS layer still uses the system's configuration, as
-    /// [`Network::new`] reads it. Under `socks5`, its credentials come from
+    /// [`Network::new`] reads and follows it. Under `socks5`, its credentials come from
     /// the operating system's randomness, whose failure fails it.
     #[doc(hidden)]
     pub fn with_lookup(
         policy: NetworkPolicy,
         lookup: Option<Arc<dyn NameLookup>>,
     ) -> Result<Self, NetworkError> {
-        let dns = is_direct(&policy).then(DnsConfig::system);
+        let dns = is_direct(&policy).then(SharedDns::system);
         Self::assemble(policy, lookup, dns)
     }
 
@@ -321,7 +334,7 @@ impl Network {
     fn assemble(
         policy: NetworkPolicy,
         lookup: Option<Arc<dyn NameLookup>>,
-        dns: Option<DnsConfig>,
+        dns: Option<SharedDns>,
     ) -> Result<Self, NetworkError> {
         #[cfg(feature = "socks")]
         {
@@ -344,7 +357,7 @@ impl Network {
         lookup: Option<Arc<dyn NameLookup>>,
         random: fn(&mut [u8]) -> Result<(), crate::socks::RandomFailed>,
     ) -> Result<Self, NetworkError> {
-        let dns = is_direct(&policy).then(DnsConfig::system);
+        let dns = is_direct(&policy).then(SharedDns::system);
         Self::build_with_random(policy, lookup, dns, random)
     }
 
@@ -354,7 +367,7 @@ impl Network {
     fn build_with_random(
         policy: NetworkPolicy,
         lookup: Option<Arc<dyn NameLookup>>,
-        dns: Option<DnsConfig>,
+        dns: Option<SharedDns>,
         random: fn(&mut [u8]) -> Result<(), crate::socks::RandomFailed>,
     ) -> Result<Self, NetworkError> {
         let socks = match policy.mode() {
@@ -380,7 +393,7 @@ impl Network {
     fn build(
         policy: NetworkPolicy,
         lookup: Option<Arc<dyn NameLookup>>,
-        dns: Option<DnsConfig>,
+        dns: Option<SharedDns>,
     ) -> Self {
         Self {
             inner: Arc::new(Inner {
@@ -426,12 +439,17 @@ impl Network {
 
     /// The DNS configuration of the network's own lookups under `direct`
     /// (the gate's resolver's, with checked addresses, and the libp2p
-    /// transports' DNS layer's), read once when it was built; its
-    /// [`DnsConfig::source`] says whether it is the system's or the
-    /// fallback, and why. `None` under the legacy policy, whose crates
-    /// resolve as they did before, and under `socks5`, whose names go to
-    /// the proxy.
-    pub fn dns(&self) -> Option<&DnsConfig> {
+    /// transports' DNS layer's), as it is now; its [`DnsConfig::source`]
+    /// says whether it is the system's or the fallback, and why. `None`
+    /// under the legacy policy, whose crates resolve as they did before,
+    /// and under `socks5`, whose names go to the proxy.
+    pub fn dns(&self) -> Option<DnsConfig> {
+        self.inner.dns.as_ref().map(SharedDns::current)
+    }
+
+    /// What holds that configuration, and follows the system's: `None`
+    /// where [`Network::dns`] is.
+    pub fn shared_dns(&self) -> Option<&SharedDns> {
         self.inner.dns.as_ref()
     }
 

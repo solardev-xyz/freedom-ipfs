@@ -9,6 +9,9 @@
 // - it resolves through a [`DnsResolver`] alone, with no `Resolver` trait,
 //   and has no constructor of its own configuration (the network's
 //   [`crate::resolve::DnsConfig`] builds the resolver);
+// - a dial's lookups ask the network's configuration as it is at the
+//   dial's first lookup, which follows the system's
+//   ([`FollowingResolver`]), and one that reached no server tells it;
 // - an answer with no address of the type asked for is an error, where
 //   libp2p-dns panics on one (`expect`), and a replaced component's index
 //   is never `expect`ed either;
@@ -56,7 +59,7 @@ use libp2p::core::transport::{DialOpts, ListenerId, TransportError, TransportEve
 use multiaddr::{Multiaddr, Protocol};
 use parking_lot::Mutex;
 
-use crate::resolve::DnsResolver;
+use crate::resolve::{DnsResolver, FollowingResolver};
 
 /// The prefix for `dnsaddr` protocol TXT record lookups.
 const DNSADDR_PREFIX: &str = "_dnsaddr.";
@@ -81,12 +84,19 @@ pub struct Transport<T> {
     /// The underlying transport.
     inner: Arc<Mutex<T>>,
     /// The DNS resolver used when dialing addresses with DNS components.
-    resolver: DnsResolver,
+    resolver: FollowingResolver,
 }
 
 impl<T> Transport<T> {
     /// `inner`, its dials' DNS components resolved through `resolver`.
     pub fn new(inner: T, resolver: DnsResolver) -> Self {
+        Self::following(inner, FollowingResolver::fixed(resolver))
+    }
+
+    /// `inner`, each dial's DNS components resolved through the
+    /// configuration `resolver` follows, as it is at the dial's first
+    /// lookup.
+    pub(crate) fn following(inner: T, resolver: FollowingResolver) -> Self {
         Self {
             inner: Arc::new(Mutex::new(inner)),
             resolver,
@@ -168,6 +178,9 @@ where
             let mut dns_lookups = 0;
             let mut dial_attempts = 0;
             let mut unresolved = vec![addr];
+            // The resolver every lookup of this dial asks, picked at the
+            // first one.
+            let mut picked = None;
 
             // Resolve (i.e. replace) all DNS protocol components, initiating
             // dialing attempts as soon as there is another fully resolved
@@ -190,8 +203,21 @@ where
                         continue;
                     }
                     dns_lookups += 1;
-                    match resolve(&name, &resolver).await {
+                    if picked.is_none() {
+                        match resolver.pick().await {
+                            Ok(resolver) => picked = Some(resolver),
+                            Err(e) => {
+                                dial_errors.push(Error::ResolveError(e));
+                                continue;
+                            }
+                        }
+                    }
+                    let Some(current) = &picked else {
+                        continue;
+                    };
+                    match resolve(&name, &current.resolver).await {
                         Err(e) => {
+                            current.failed(&e);
                             // Record the resolution error.
                             dial_errors.push(Error::ResolveError(e));
                         }

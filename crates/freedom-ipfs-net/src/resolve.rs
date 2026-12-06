@@ -18,11 +18,19 @@
 //!
 //! **One DNS configuration** ([`DnsConfig`]) serves a `direct` network's
 //! own lookups: the gate's resolver's, and the libp2p transports' DNS layer
-//! (`/dns*`, `/dnsaddr`, WebSocket names). It is read once, when the
-//! network is built: the system's (on Unix, `/etc/resolv.conf`, parsed),
-//! or a fallback, Cloudflare's resolvers, only when that can't be read or
+//! (`/dns*`, `/dnsaddr`, WebSocket names). It is read when the network is
+//! built: the system's (on Unix, `/etc/resolv.conf`, parsed), or a
+//! fallback, Cloudflare's resolvers, only when that can't be read or
 //! parsed. Which one it is, and why, is [`DnsConfig::source`], for a host
 //! to report.
+//!
+//! **It follows the system's while the network runs** ([`SharedDns`],
+//! freedom-core #616): read again at most every 30 s while lookups use it,
+//! and at once after a lookup that reached no server, and swapped in when
+//! its nameservers change. A lookup under way finishes on the configuration
+//! it started with. A read that gives nothing to take keeps the current
+//! one. A host shares one [`SharedDns`] among its networks
+//! ([`crate::Network::with_shared_dns`]), so a change reaches them all.
 //!
 //! **Every name is looked up exactly as written**, as an absolute name: a
 //! configuration's search list and domain are dropped and its `ndots` is 0,
@@ -65,6 +73,13 @@ use crate::capability::{NetworkCapability, Revoked};
 use crate::gate::{check_address, classify_host, AddressRefusal, Nat64State, Target};
 use crate::policy::Nat64Handle;
 
+mod shared;
+
+pub(crate) use shared::FollowingResolver;
+pub use shared::{
+    DnsEvent, Refresh, SharedDns, Timing, FAILURE_REREAD_GAP, READ_WAIT, REREAD_INTERVAL,
+};
+
 /// A boxed lookup in flight.
 pub type LookupFuture = Pin<Box<dyn Future<Output = Result<Vec<IpAddr>, LookupError>> + Send>>;
 
@@ -80,9 +95,9 @@ pub trait NameLookup: fmt::Debug + Send + Sync {
 #[error("the name couldn't be resolved: {0}")]
 pub struct LookupError(pub String);
 
-/// The DNS configuration a `direct` network's own lookups use (see the
+/// A DNS configuration a `direct` network's own lookups use (see the
 /// module's documentation): the gate's resolver's and the libp2p
-/// transports' DNS layer's, chosen once, when the network is built.
+/// transports' DNS layer's. A [`SharedDns`] holds the current one.
 #[derive(Clone, Debug)]
 pub struct DnsConfig {
     config: ResolverConfig,
@@ -296,6 +311,35 @@ impl DnsConfig {
         zone_of(&self.zones, ip)
     }
 
+    /// Whether `other` asks the same servers the same way: the same
+    /// nameservers in the same order, each with its zone, its connections'
+    /// ports, protocols and bind addresses, and whether it trusts NXDOMAIN;
+    /// and the options a system's configuration sets that change how they
+    /// are asked (`timeout`, `attempts`, `edns0`; `ndots` is always 0). The
+    /// source, and options no system's configuration sets, don't count.
+    fn same_as(&self, other: &Self) -> bool {
+        fn servers(dns: &DnsConfig) -> Vec<impl PartialEq + '_> {
+            dns.config
+                .name_servers()
+                .iter()
+                .map(|server| {
+                    (
+                        server.ip,
+                        dns.zone(server.ip),
+                        server.trust_negative_responses,
+                        server
+                            .connections
+                            .iter()
+                            .map(|c| (c.port, &c.protocol, c.bind_addr))
+                            .collect::<Vec<_>>(),
+                    )
+                })
+                .collect()
+        }
+        let options = |dns: &Self| (dns.options.timeout, dns.options.attempts, dns.options.edns0);
+        servers(self) == servers(other) && options(self) == options(other)
+    }
+
     /// A resolver over this configuration. Hickory's builder fails only
     /// for a TLS configuration, and this crate builds hickory without TLS.
     pub(crate) fn resolver(&self) -> Result<DnsResolver, NetError> {
@@ -306,15 +350,6 @@ impl DnsConfig {
         Resolver::builder_with_config(self.config.clone(), provider)
             .with_options(self.options.clone())
             .build()
-    }
-
-    /// The gate's resolver's lookups over this configuration: every lookup
-    /// fails, with why, if no resolver could be built over it.
-    pub(crate) fn lookup(&self) -> Arc<dyn NameLookup> {
-        match self.resolver() {
-            Ok(resolver) => Arc::new(HickoryLookup(resolver)),
-            Err(err) => Arc::new(Unbuilt(err.to_string())),
-        }
     }
 }
 
@@ -609,14 +644,6 @@ fn zone_index(zone: &str) -> Option<u32> {
     (index != 0).then_some(index)
 }
 
-struct HickoryLookup(DnsResolver);
-
-impl fmt::Debug for HickoryLookup {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("HickoryLookup")
-    }
-}
-
 /// Lookups over a configuration no resolver could be built for: each one
 /// fails, with why.
 #[derive(Debug)]
@@ -626,22 +653,6 @@ impl NameLookup for Unbuilt {
     fn lookup(&self, _name: &str) -> LookupFuture {
         let why = self.0.clone();
         Box::pin(async move { Err(LookupError(why)) })
-    }
-}
-
-impl NameLookup for HickoryLookup {
-    fn lookup(&self, name: &str) -> LookupFuture {
-        let resolver = self.0.clone();
-        // Looked up exactly as written, an absolute name (see the module's
-        // documentation).
-        let name = format!("{name}.");
-        Box::pin(async move {
-            resolver
-                .lookup_ip(name)
-                .await
-                .map(|lookup| lookup.iter().collect())
-                .map_err(|err| LookupError(err.to_string()))
-        })
     }
 }
 
@@ -1285,7 +1296,11 @@ mod tests {
                 1
             ))]
         );
-        let answer = dns.lookup().lookup("zoned.example").await.unwrap();
+        let answer = SharedDns::fixed(dns)
+            .lookup()
+            .lookup("zoned.example")
+            .await
+            .unwrap();
         assert!(
             answer.contains(&"192.0.2.1".parse::<IpAddr>().unwrap()),
             "{answer:?}"
@@ -1396,7 +1411,7 @@ mod tests {
             }
         });
         let dns = parsed("a-then-aaaa", "nameserver 127.0.0.1\n").with_port(port);
-        let lookup = dns.lookup();
+        let lookup = SharedDns::fixed(dns).lookup();
         assert_eq!(
             lookup.lookup("v4.example").await.unwrap(),
             ["192.0.2.1".parse::<IpAddr>().unwrap()]
