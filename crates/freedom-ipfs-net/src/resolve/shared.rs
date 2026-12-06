@@ -21,17 +21,23 @@
 //!   failed already; the next one waits for the read.
 //!
 //! It has no thread of its own: a read runs on the lookup's runtime's
-//! blocking pool, one at a time.
+//! blocking pool. **Reads run one at a time,** a host's
+//! [`SharedDns::refresh`] included: each reads and takes its configuration
+//! before the next reads, so the configuration taken last is the one the
+//! system had last.
 //!
 //! **What a read changes:**
 //! - **Its nameservers differ** (their addresses, zones, ports and
 //!   protocols), or the options read with them that change how they are
 //!   asked (`timeout`, `attempts`, `edns0`): it replaces the current
 //!   configuration. The generation goes up by one, and the observer hears
-//!   [`DnsEvent::Changed`], with the count of servers and no address.
+//!   [`DnsEvent::Changed`], with the count of servers and no address; the
+//!   log says the same.
 //! - **It gives nothing to take:** the system's configuration couldn't be
 //!   read or parsed, or named no nameserver (what would be the fallback's
-//!   reason at the start). The current configuration is kept, and the
+//!   reason at the start). The current configuration is kept (the log
+//!   names the reason's kind, [`DnsFallback::kind`], never its text, which
+//!   can quote a nameserver), and the
 //!   observer hears [`DnsEvent::Kept`] once, until a read gives one again
 //!   or fails for another reason; never for the reason the first read
 //!   failed for, which the host reports. On Linux, that is a confined process
@@ -112,8 +118,6 @@ pub enum Refresh {
     Changed { servers: usize, generation: u64 },
     /// No configuration to take, for this reason: the current one is kept.
     Kept(DnsFallback),
-    /// A read started later was taken first: this one was dropped.
-    Superseded,
 }
 
 /// A reader of the system's configuration, or a test's.
@@ -134,6 +138,9 @@ struct Shared {
     reader: Option<Reader>,
     observer: Observer,
     timing: Timing,
+    /// Held by a read from before it reads until it has taken what it read:
+    /// reads run one at a time. Never taken under `state`'s lock.
+    one_read: Mutex<()>,
     state: Mutex<State>,
     /// Bumped as each read a lookup started ends, for the lookups that wait
     /// for it.
@@ -150,12 +157,8 @@ struct State {
     last_read: Instant,
     /// When lookup failures last started a read.
     last_failure_read: Option<Instant>,
-    /// A read a lookup started is under way.
+    /// A read a lookup started is under way, or waits for its turn.
     reading: bool,
-    /// Reads started, each one's number.
-    started: u64,
-    /// The number of the latest read taken.
-    applied: u64,
     /// Why the reads since the last one that gave a configuration gave
     /// none: [`DnsEvent::Kept`] was heard for it.
     kept: Option<DnsFallback>,
@@ -188,9 +191,12 @@ impl SharedDns {
     }
 
     /// The configuration `reader` gives, read now, and read again under
-    /// `timing`; `observer` hears each change and each configuration kept.
-    /// The host's reader is [`DnsConfig::system`]; a test's gives what it
-    /// is told.
+    /// `timing`; `observer` hears each change and each configuration kept,
+    /// in the order the reads ran. The host's reader is
+    /// [`DnsConfig::system`]; a test's gives what it is told. The observer
+    /// runs while its read still holds the turn of reads: it may ask for the
+    /// configuration ([`SharedDns::current`], [`SharedDns::generation`]),
+    /// but must never [`SharedDns::refresh`] it.
     pub fn following(
         reader: impl Fn() -> DnsConfig + Send + Sync + 'static,
         timing: Timing,
@@ -211,6 +217,7 @@ impl SharedDns {
                 reader,
                 observer,
                 timing,
+                one_read: Mutex::new(()),
                 state: Mutex::new(State {
                     current: Arc::new(first),
                     generation: 0,
@@ -218,8 +225,6 @@ impl SharedDns {
                     last_read: Instant::now(),
                     last_failure_read: None,
                     reading: false,
-                    started: 0,
-                    applied: 0,
                     kept,
                 }),
                 reads,
@@ -248,19 +253,11 @@ impl SharedDns {
         self.inner.reader.is_some()
     }
 
-    /// Reads the configuration now, on this thread, and takes it as a
-    /// lookup's read would: for a host that knows the network changed, and
-    /// for tests. It blocks for the read.
+    /// Reads the configuration on this thread, once any read under way has
+    /// ended, and takes it as a lookup's read would: for a host that knows
+    /// the network changed, and for tests. It blocks for both.
     pub fn refresh(&self) -> Refresh {
-        let Some(reader) = &self.inner.reader else {
-            return Refresh::Fixed;
-        };
-        let number = {
-            let mut state = self.inner.state.lock();
-            state.started += 1;
-            state.started
-        };
-        self.inner.apply(number, reader())
+        self.inner.read()
     }
 
     /// The configuration now, shared, and its generation.
@@ -332,26 +329,30 @@ impl Shared {
     /// the lock is released ([`Read::run`]).
     fn start(shared: &Arc<Self>, state: &mut State, failure: bool, now: Instant) -> Read {
         state.reading = true;
-        state.started += 1;
         if failure {
             state.last_failure_read = Some(now);
         }
-        Read {
-            guard: Reading(shared.clone()),
-            number: state.started,
-        }
+        Read(Reading(shared.clone()))
     }
 
-    /// Takes read number `number`'s configuration, `read`, as the module's
-    /// documentation says, and tells the observer what changed.
-    fn apply(&self, number: u64, read: DnsConfig) -> Refresh {
+    /// One read, in its turn: once any read under way has ended, reads the
+    /// configuration and takes it ([`Shared::apply`]) before the next read
+    /// begins.
+    fn read(&self) -> Refresh {
+        let Some(reader) = &self.reader else {
+            return Refresh::Fixed;
+        };
+        let _turn = self.one_read.lock();
+        let read = reader();
+        self.apply(read)
+    }
+
+    /// Takes `read`, as the module's documentation says, and tells the
+    /// observer what changed. Its read holds the turn of reads.
+    fn apply(&self, read: DnsConfig) -> Refresh {
         let (refresh, event) = {
             let mut state = self.state.lock();
             state.last_read = Instant::now();
-            if number < state.applied {
-                return Refresh::Superseded;
-            }
-            state.applied = number;
             match unusable(&read) {
                 Some(why) => {
                     let event =
@@ -388,8 +389,10 @@ impl Shared {
                 servers,
                 generation,
             }) => tracing::info!(servers, generation, "the DNS configuration changed"),
+            // The reason's kind alone: an unparseable file's reason can
+            // quote a nameserver and its zone. The observer gets it whole.
             Some(DnsEvent::Kept(why)) => {
-                tracing::info!(%why, "the DNS configuration is kept")
+                tracing::info!(reason = why.kind(), "the DNS configuration is kept")
             }
             None => {}
         }
@@ -425,21 +428,17 @@ pub(crate) fn unreachable(err: &NetError) -> bool {
 }
 
 /// A read a lookup started, to run once the state's lock is released.
-struct Read {
-    guard: Reading,
-    number: u64,
-}
+struct Read(Reading);
 
 impl Read {
-    /// Runs the read on the current runtime's blocking pool, or on this
-    /// thread outside any runtime. A read dropped before it runs (its
-    /// runtime shutting down) still ends, through its guard.
+    /// Runs the read, in its turn ([`Shared::read`]), on the current
+    /// runtime's blocking pool, or on this thread outside any runtime. A
+    /// read dropped before it runs (its runtime shutting down) still ends,
+    /// through its guard.
     fn run(self) {
         let read = move || {
-            let Read { guard, number } = self;
-            if let Some(reader) = &guard.0.reader {
-                guard.0.apply(number, reader());
-            }
+            let Read(guard) = self;
+            guard.0.read();
         };
         match tokio::runtime::Handle::try_current() {
             Ok(runtime) => drop(runtime.spawn_blocking(read)),
@@ -812,20 +811,159 @@ mod tests {
         assert_eq!(dns.generation(), 0);
     }
 
-    /// A read that started before another one was taken is dropped.
+    /// Releases a held read when told, or when dropped, so a failed
+    /// assertion ends its test rather than leaving the runtime waiting for
+    /// the read.
+    struct Release(Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>);
+
+    impl Release {
+        fn new() -> Self {
+            Self(Arc::new((
+                std::sync::Mutex::new(false),
+                std::sync::Condvar::new(),
+            )))
+        }
+
+        fn now(&self) {
+            let (lock, ready) = &*self.0;
+            *lock.lock().unwrap() = true;
+            ready.notify_all();
+        }
+
+        /// Blocks this thread until released.
+        fn wait(gate: &(std::sync::Mutex<bool>, std::sync::Condvar)) {
+            let (lock, ready) = gate;
+            let mut released = lock.lock().unwrap();
+            while !*released {
+                released = ready.wait(released).unwrap();
+            }
+        }
+    }
+
+    impl Drop for Release {
+        fn drop(&mut self) {
+            self.now();
+        }
+    }
+
+    /// Reads never overlap (Codex round 1 on #93): a refresh while a
+    /// lookup's read is under way waits for it, then reads, so what the
+    /// system had last is what is kept, whichever read started first. The
+    /// lookup's read is held before it reads; meanwhile the system changes
+    /// to B and a host refreshes; then it changes to C, and the held read
+    /// goes on.
+    #[tokio::test]
+    async fn a_refresh_waits_for_a_read_under_way_and_the_last_read_wins() {
+        let release = Release::new();
+        let next = Arc::new(Mutex::new(naming(&["192.0.2.1"])));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (held, sampled, counted) = (release.0.clone(), next.clone(), calls.clone());
+        let dns = SharedDns::following(
+            move || {
+                // The second read, the lookup's, is held.
+                if counted.fetch_add(1, Ordering::SeqCst) == 1 {
+                    Release::wait(&held);
+                }
+                sampled.lock().clone()
+            },
+            timing(NEVER, NEVER),
+            |_: &DnsEvent| {},
+        );
+        dns.lookup_failed(0, &timeout());
+        for _ in 0..100 {
+            if calls.load(Ordering::SeqCst) == 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 2, "the lookup's read is held");
+        *next.lock() = naming(&["192.0.2.2"]);
+        let refreshing = {
+            let dns = dns.clone();
+            std::thread::spawn(move || dns.refresh())
+        };
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        *next.lock() = naming(&["192.0.2.3"]);
+        release.now();
+        let refreshed = tokio::task::spawn_blocking(move || refreshing.join().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(refreshed, Refresh::Unchanged, "the refresh read after it");
+        assert_eq!(dns.current().servers(), ["192.0.2.3:53".parse().unwrap()]);
+        assert_eq!(dns.generation(), 1);
+    }
+
+    /// What tracing events say on the thread it is the default for: each
+    /// event's fields, as text.
+    #[derive(Clone, Default)]
+    struct Captured(Arc<Mutex<Vec<String>>>);
+
+    impl tracing::Subscriber for Captured {
+        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+
+        fn event(&self, event: &tracing::Event<'_>) {
+            struct Text(String);
+            impl tracing::field::Visit for Text {
+                fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn fmt::Debug) {
+                    self.0.push_str(&format!("{}={value:?} ", field.name()));
+                }
+            }
+            let mut text = Text(String::new());
+            event.record(&mut text);
+            self.0.lock().push(text.0);
+        }
+
+        fn enter(&self, _: &tracing::span::Id) {}
+
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    /// The log names no address (Codex round 1 on #93): a change logs the
+    /// count of servers, and a configuration kept logs its reason's kind
+    /// alone, though an unparseable file's reason quotes its nameserver.
+    /// The observer's event keeps the reason whole.
     #[test]
-    fn an_older_read_never_replaces_a_newer_one() {
+    fn the_log_names_no_address() {
+        let captured = Captured::default();
         let fake = Fake::new(naming(&["192.0.2.1"]));
         let dns = fake.dns(timing(NEVER, NEVER));
+        tracing::subscriber::with_default(captured.clone(), || {
+            fake.set(naming(&["192.0.2.77", "2001:db8::77"]));
+            assert!(matches!(dns.refresh(), Refresh::Changed { .. }));
+            fake.set(DnsConfig::fallback(DnsFallback::Unparseable(
+                "nameserver fe80::77%eth9: no interface eth9 here".into(),
+            )));
+            assert!(matches!(dns.refresh(), Refresh::Kept(_)));
+            fake.set(DnsConfig::fallback(DnsFallback::Unparseable(
+                "nameserver 192.0.2.78 isn't an address".into(),
+            )));
+            assert!(matches!(dns.refresh(), Refresh::Kept(_)));
+        });
+        let lines = captured.0.lock().clone();
+        assert_eq!(lines.len(), 3, "{lines:?}");
+        for line in &lines {
+            for address in ["192.0.2.", "2001:db8::", "fe80::", "eth9"] {
+                assert!(!line.contains(address), "{line}");
+            }
+        }
+        assert!(lines[0].contains("servers=2"), "{}", lines[0]);
+        for line in &lines[1..] {
+            assert!(line.contains("unparseable"), "{line}");
+        }
         assert!(matches!(
-            dns.inner.apply(2, naming(&["192.0.2.2"])),
-            Refresh::Changed { .. }
+            &fake.events()[1],
+            DnsEvent::Kept(DnsFallback::Unparseable(why)) if why.contains("eth9")
         ));
-        assert_eq!(
-            dns.inner.apply(1, naming(&["192.0.2.3"])),
-            Refresh::Superseded
-        );
-        assert_eq!(dns.current().servers(), ["192.0.2.2:53".parse().unwrap()]);
     }
 
     /// A lookup reads again once the interval has passed since the last
@@ -896,38 +1034,13 @@ mod tests {
     /// on with the configuration it has; the read is still taken.
     #[tokio::test]
     async fn a_slow_read_holds_a_lookup_back_at_most_the_wait() {
-        /// Releases the held read when dropped, so a failed assertion ends
-        /// the test rather than leaving its runtime waiting for the read.
-        struct Release(Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>);
-
-        impl Release {
-            fn now(&self) {
-                let (lock, ready) = &*self.0;
-                *lock.lock().unwrap() = true;
-                ready.notify_all();
-            }
-        }
-
-        impl Drop for Release {
-            fn drop(&mut self) {
-                self.now();
-            }
-        }
-
-        let release = Release(Arc::new((
-            std::sync::Mutex::new(false),
-            std::sync::Condvar::new(),
-        )));
+        let release = Release::new();
         let held = release.0.clone();
         let first = Arc::new(AtomicUsize::new(0));
         let dns = SharedDns::following(
             move || {
                 if first.fetch_add(1, Ordering::SeqCst) > 0 {
-                    let (lock, ready) = &*held;
-                    let mut released = lock.lock().unwrap();
-                    while !*released {
-                        released = ready.wait(released).unwrap();
-                    }
+                    Release::wait(&held);
                     return naming(&["192.0.2.2"]);
                 }
                 naming(&["192.0.2.1"])

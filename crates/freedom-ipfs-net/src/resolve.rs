@@ -137,6 +137,20 @@ pub enum DnsFallback {
     Unsupported,
 }
 
+impl DnsFallback {
+    /// The reason's kind, a fixed word for logs: `unreadable`,
+    /// `unparseable` or `unsupported`. The reason's text can quote a
+    /// nameserver and its zone (`nameserver fe80::1%eth0: no interface
+    /// eth0 here`); this never does.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::Unreadable(_) => "unreadable",
+            Self::Unparseable(_) => "unparseable",
+            Self::Unsupported => "unsupported",
+        }
+    }
+}
+
 impl fmt::Display for DnsSource {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
