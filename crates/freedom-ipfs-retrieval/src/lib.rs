@@ -3027,7 +3027,15 @@ impl HttpRetriever {
         Ok(Some(providers))
     }
 
+    /// Remembers `providers` for `cid`, an empty set briefly. An offline
+    /// retriever remembers nothing: it looked nothing up, so its empty set
+    /// says nothing of the network, and an online node on the same store
+    /// would take it as a lookup's answer and fail the CID until it expired.
+    /// It still reads what an online lookup remembered.
     fn cache_providers(&self, cid: &Cid, providers: &[Provider]) -> Result<()> {
+        if self.routing.is_offline() {
+            return Ok(());
+        }
         let records = providers
             .iter()
             .map(|provider| CachedProviderRecord {
@@ -13385,6 +13393,39 @@ mod shared_limits_tests {
         established(&mut free).await;
         assert_eq!(limits.bitswap_connections(), 1);
         peer_task.abort();
+    }
+
+    /// An offline retriever's miss leaves no provider record behind: an
+    /// online node on the same store would take an empty one as a lookup's
+    /// answer and fail the CID for 30 seconds (freedom-browser #1476). It
+    /// still serves through a provider an online lookup remembered.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_offline_retrievers_miss_leaves_no_provider_record() {
+        let (remembered, data) = block(b"a block an earlier lookup found");
+        let provider = HeldProvider::spawn(&[(remembered, data)], &[]).await;
+        let store = SqliteBlockStore::in_memory(1 << 20).unwrap();
+        store
+            .put_provider_records(&remembered, &[provider.record()], Duration::from_secs(60))
+            .unwrap();
+        let offline = HttpRetriever::new(
+            ProviderRoutingClient::Offline
+                .with_stats(freedom_ipfs_routing::RoutingStatsHandle::default()),
+            store.clone(),
+        );
+
+        let (missing, _) = block(b"a block nobody has");
+        let err = offline
+            .fetch_block_uncached_with_source(&missing, None)
+            .await
+            .unwrap_err();
+        assert!(is_no_provider_error(&err), "{err:?}");
+        assert_eq!(store.get_provider_records(&missing).unwrap(), None);
+
+        offline
+            .fetch_block_uncached_with_source(&remembered, None)
+            .await
+            .unwrap();
+        assert!(provider.saw(&remembered));
     }
 }
 
