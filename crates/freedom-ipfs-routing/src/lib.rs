@@ -266,6 +266,15 @@ pub enum ProviderRoutingClient {
 }
 
 impl ProviderRoutingClient {
+    /// Whether the client asks nobody: offline routing, observed or not.
+    pub fn is_offline(&self) -> bool {
+        match self {
+            Self::Offline => true,
+            Self::Observed { inner, .. } => inner.is_offline(),
+            Self::Delegated(_) | Self::Auto(_) | Self::LightDht(_) => false,
+        }
+    }
+
     pub async fn providers(&self, cid: &Cid) -> Result<Vec<Provider>> {
         let providers = match self {
             Self::Offline => Ok(Vec::new()),
