@@ -932,7 +932,7 @@ dependencies = [
 
 [[package]]
 name = "freedom-ipfs-addr"
-version = "0.4.6"
+version = "0.5.0"
 dependencies = [
  "data-encoding",
  "thiserror 2.0.18",
@@ -941,7 +941,7 @@ dependencies = [
 
 [[package]]
 name = "freedom-ipfs-core"
-version = "0.4.6"
+version = "0.5.0"
 dependencies = [
  "bytes",
  "cid",
@@ -955,7 +955,7 @@ dependencies = [
 
 [[package]]
 name = "freedom-ipfs-gateway"
-version = "0.4.6"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -988,7 +988,7 @@ dependencies = [
 
 [[package]]
 name = "freedom-ipfs-mobile"
-version = "0.4.6"
+version = "0.5.0"
 dependencies = [
  "axum",
  "cid",
@@ -1010,7 +1010,7 @@ dependencies = [
 
 [[package]]
 name = "freedom-ipfs-namesys"
-version = "0.4.6"
+version = "0.5.0"
 dependencies = [
  "async-trait",
  "cid",
@@ -1031,7 +1031,7 @@ dependencies = [
 
 [[package]]
 name = "freedom-ipfs-net"
-version = "0.4.6"
+version = "0.5.0"
 dependencies = [
  "data-encoding",
  "either",
@@ -1062,7 +1062,7 @@ dependencies = [
 
 [[package]]
 name = "freedom-ipfs-retrieval"
-version = "0.4.6"
+version = "0.5.0"
 dependencies = [
  "bytes",
  "cid",
@@ -1093,7 +1093,7 @@ dependencies = [
 
 [[package]]
 name = "freedom-ipfs-routing"
-version = "0.4.6"
+version = "0.5.0"
 dependencies = [
  "async-trait",
  "cid",
@@ -1117,7 +1117,7 @@ dependencies = [
 
 [[package]]
 name = "freedom-ipfs-socks"
-version = "0.4.6"
+version = "0.5.0"
 dependencies = [
  "data-encoding",
  "freedom-ipfs-addr",
@@ -1126,7 +1126,7 @@ dependencies = [
 
 [[package]]
 name = "freedom-ipfs-store"
-version = "0.4.6"
+version = "0.5.0"
 dependencies = [
  "cid",
  "freedom-ipfs-core",
@@ -1141,7 +1141,7 @@ dependencies = [
 
 [[package]]
 name = "freedom-ipfs-unixfs"
-version = "0.4.6"
+version = "0.5.0"
 dependencies = [
  "cid",
  "freedom-ipfs-core",
@@ -2521,7 +2521,7 @@ dependencies = [
 
 [[package]]
 name = "mobile-web-harness"
-version = "0.4.6"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -4952,7 +4952,7 @@ dependencies = [
 
 [[package]]
 name = "xtask"
-version = "0.4.6"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "clap",
