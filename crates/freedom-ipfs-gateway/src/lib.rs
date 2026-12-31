@@ -4333,6 +4333,59 @@ mod tests {
         assert_eq!(body, Bytes::from_static(data));
     }
 
+    /// `/ipfs/<identity CID>` is answered from the CID: a 200 with the
+    /// CID's digest as the body, with a fetching provider whose router is
+    /// never asked (freedom-core #767: `/ipfs/bafkqaaa` went to the public
+    /// routers and came back 502 when their only gateway was down).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn gateway_core_answers_identity_cids_without_a_lookup() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let counted = accepted.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                counted.fetch_add(1, Ordering::SeqCst);
+                drop(stream);
+            }
+        });
+        let store = SqliteBlockStore::in_memory(1024 * 1024).unwrap();
+        let provider = freedom_ipfs_retrieval::FetchingBlockProvider::new(
+            store.clone(),
+            freedom_ipfs_routing::DelegatedRoutingClient::new(format!(
+                "http://127.0.0.1:{port}/routing/v1"
+            )),
+        );
+        let core = GatewayCore::with_provider(Arc::new(provider));
+        let hello = Cid::new_v1(
+            CODEC_RAW,
+            cid::multihash::Multihash::<64>::wrap(freedom_ipfs_core::HASH_IDENTITY, b"hello")
+                .unwrap(),
+        );
+
+        for (cid, body) in [
+            ("bafkqaaa".to_string(), &b""[..]),
+            (hello.to_string(), b"hello"),
+        ] {
+            let response = tokio::time::timeout(
+                Duration::from_secs(5),
+                core.handle(GatewayCoreRequest::ipfs(
+                    cid.clone(),
+                    Method::GET,
+                    HeaderMap::new(),
+                )),
+            )
+            .await
+            .expect("an identity request waited");
+            let (status, _headers, bytes) = collect_core_response(response).await;
+            assert_eq!(status, StatusCode::OK, "{cid}");
+            assert_eq!(bytes, Bytes::copy_from_slice(body), "{cid}");
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(accepted.load(Ordering::SeqCst), 0, "a router was asked");
+        assert_eq!(store.block_count().unwrap(), 0);
+    }
+
     #[tokio::test]
     async fn gateway_core_matches_http_adapter_for_browser_semantics() {
         let store = SqliteBlockStore::in_memory(1024 * 1024).unwrap();

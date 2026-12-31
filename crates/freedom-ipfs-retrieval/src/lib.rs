@@ -1613,13 +1613,21 @@ impl HttpRetriever {
     }
 
     /// Fetches `cid` from `providers`, holding a block-fetch permit of the
-    /// shared limits, if any, for the whole fetch.
+    /// shared limits, if any, for the whole fetch. An identity CID's block
+    /// is answered from the CID, as the store answers it, without asking any
+    /// of them ([`freedom_ipfs_core::identity_block_data`]).
     pub async fn fetch_from_providers_with_source(
         &self,
         cid: &Cid,
         providers: &[Provider],
         context: Option<RetrievalRequestContext>,
     ) -> Result<(Block, RetrievalSource)> {
+        if let Some(data) = freedom_ipfs_core::identity_block_data(cid) {
+            return Ok((
+                Block::unchecked(*cid, data.to_vec()),
+                RetrievalSource::Cache,
+            ));
+        }
         let admitted;
         let providers = if !self.client.network().dial_policy().admits_everything() {
             admitted = self.admitted_providers(providers.to_vec()).await;
@@ -14155,6 +14163,83 @@ mod bitswap_tests {
         let named = [hidden("/dns4/name.example/tcp/4001")];
         let _ = bitswap_peers_with_quality(&named, &expansion).await;
         assert!(accepted.load(Ordering::SeqCst) > 0);
+    }
+
+    /// An identity CID's block is the CID's own digest, which the store
+    /// answers: a fetch asks no router and no provider for it, and stores
+    /// nothing (freedom-core #767: `/ipfs/bafkqaaa` went to the public
+    /// routers and failed when their only gateway was down).
+    #[tokio::test]
+    async fn an_identity_cid_is_fetched_without_a_lookup() {
+        let (port, accepted) = counting_listener();
+        let store = SqliteBlockStore::in_memory(1024 * 1024).unwrap();
+        let retriever = HttpRetriever::new(
+            freedom_ipfs_routing::DelegatedRoutingClient::new(format!(
+                "http://127.0.0.1:{port}/routing/v1"
+            )),
+            store.clone(),
+        );
+        let hello = Cid::new_v1(
+            freedom_ipfs_core::CODEC_RAW,
+            cid::multihash::Multihash::<64>::wrap(HASH_IDENTITY, b"hello, identity").unwrap(),
+        );
+        for (cid, data) in [
+            ("bafkqaaa".parse::<Cid>().unwrap(), &b""[..]),
+            (hello, b"hello, identity"),
+        ] {
+            let (block, source) = tokio::time::timeout(
+                Duration::from_secs(5),
+                retriever.fetch_block_with_source(&cid),
+            )
+            .await
+            .expect("an identity fetch waited")
+            .unwrap();
+            assert_eq!(block.data(), data);
+            assert_eq!(source, RetrievalSource::Cache);
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(accepted.load(Ordering::SeqCst), 0, "a router was asked");
+        assert_eq!(store.block_count().unwrap(), 0);
+    }
+
+    /// The public provider fetch answers an identity CID from the CID too:
+    /// a caller that hands it providers (an HTTP gateway, a Bitswap peer)
+    /// gets the block without any of them being asked.
+    #[tokio::test]
+    async fn an_identity_cid_from_given_providers_asks_none_of_them() {
+        let (port, accepted) = counting_listener();
+        let store = SqliteBlockStore::in_memory(1024 * 1024).unwrap();
+        let retriever = HttpRetriever::new(ProviderRoutingClient::Offline, store.clone());
+        let providers = [
+            Provider::from_parts(None, vec![format!("/ip4/127.0.0.1/tcp/{port}/http")]).unwrap(),
+            Provider::from_parts(
+                Some(POLICY_PEER.to_string()),
+                vec![format!("/ip4/127.0.0.1/tcp/{port}/p2p/{POLICY_PEER}")],
+            )
+            .unwrap(),
+        ];
+        assert_eq!(providers[0].http_urls.len(), 1, "the HTTP provider is one");
+        let hello = Cid::new_v1(
+            freedom_ipfs_core::CODEC_RAW,
+            cid::multihash::Multihash::<64>::wrap(HASH_IDENTITY, b"hello, identity").unwrap(),
+        );
+        let (block, source) = tokio::time::timeout(
+            Duration::from_secs(5),
+            retriever.fetch_from_providers_with_source(&hello, &providers, None),
+        )
+        .await
+        .expect("an identity fetch waited")
+        .unwrap();
+        assert_eq!(block.data(), b"hello, identity");
+        assert_eq!(source, RetrievalSource::Cache);
+        let block = retriever
+            .fetch_from_providers(&"bafkqaaa".parse().unwrap(), &providers)
+            .await
+            .unwrap();
+        assert_eq!(block.data(), b"");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(accepted.load(Ordering::SeqCst), 0, "a provider was asked");
+        assert_eq!(store.block_count().unwrap(), 0);
     }
 
     /// Candidate choice drops what the policy can't dial before each

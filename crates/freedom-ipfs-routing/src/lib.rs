@@ -1228,9 +1228,26 @@ fn policy_admits(addr: &str, policy: &DialPolicy) -> bool {
         || Multiaddr::from_str(addr).is_ok_and(|addr| policy.check_now(&addr).is_ok())
 }
 
-/// The providers' HTTP base URLs the policy admits, as retrieval will try
-/// them.
+/// The distinct HTTP base URLs of the providers that the policy admits, as
+/// retrieval will try them. Records that share a URL count once: several
+/// peer IDs announcing one gateway are one place to fetch from, and if they
+/// met the streaming target together, the lookup would end before another
+/// provider's URL arrived, leaving retrieval only the one gateway to try.
 fn dialable_http_url_count(providers: &[Provider], policy: &DialPolicy) -> usize {
+    providers
+        .iter()
+        .flat_map(|provider| provider.http_urls.iter())
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .filter(|url| policy.check_url_now(url).is_ok())
+        .count()
+}
+
+/// The providers' HTTP base URLs the policy admits, one per record: what
+/// the streaming target counted before it counted distinct URLs. A stream
+/// cut short once this met the target keeps its records, as the lookup
+/// returned with them at that point then.
+fn dialable_http_url_record_count(providers: &[Provider], policy: &DialPolicy) -> usize {
     providers
         .iter()
         .flat_map(|provider| provider.http_urls.iter())
@@ -1387,7 +1404,15 @@ async fn limited_response_providers_with_direct_bitswap_target(
     let mut first_http_provider_deadline = None;
     let mut direct_bitswap_target_elapsed = None;
     let mut direct_bitswap_target_deadline = None;
-    loop {
+    // Whether the records read so far met the HTTP target counted one per
+    // record, as the lookup counted before it counted distinct URLs: it
+    // returned with them there. Set as each line is read, with the policy
+    // of that moment.
+    let mut record_target_met = false;
+    // The error that ended the stream early, if any: a transport error, the
+    // size cap, or a line that doesn't parse.
+    let mut cut = None;
+    'stream: loop {
         let next_deadline =
             earliest_deadline(first_http_provider_deadline, direct_bitswap_target_deadline);
         let chunk = if let Some(deadline) = next_deadline {
@@ -1419,20 +1444,33 @@ async fn limited_response_providers_with_direct_bitswap_target(
         let Some(chunk) = chunk else {
             break;
         };
-        let chunk = chunk?;
+        let chunk = match chunk {
+            Ok(chunk) => chunk,
+            Err(err) => {
+                cut = Some(err.into());
+                break;
+            }
+        };
         first_chunk_elapsed.get_or_insert_with(|| started.elapsed());
         bytes_read = bytes_read.saturating_add(chunk.len());
         if bytes_read > max_bytes {
-            return Err(RoutingError::InvalidResponse(format!(
+            cut = Some(RoutingError::InvalidResponse(format!(
                 "delegated routing response exceeded {max_bytes} bytes"
             )));
+            break;
         }
         buffered.extend_from_slice(&chunk);
 
         while let Some(newline_index) = buffered.iter().position(|byte| *byte == b'\n') {
             let line = buffered.drain(..=newline_index).collect::<Vec<_>>();
-            append_provider_response_line(&line, &mut providers)?;
+            if let Err(err) = append_provider_response_line(&line, &mut providers) {
+                cut = Some(err);
+                break 'stream;
+            }
             line_count = line_count.saturating_add(1);
+            record_target_met = record_target_met
+                || dialable_http_url_record_count(&providers, policy)
+                    >= STREAMING_DELEGATED_HTTP_PROVIDER_TARGET;
             if first_http_provider_elapsed.is_none()
                 && dialable_http_url_count(&providers, policy) > 0
             {
@@ -1472,9 +1510,39 @@ async fn limited_response_providers_with_direct_bitswap_target(
         }
     }
 
-    append_provider_response_line(&buffered, &mut providers)?;
-    if !trim_ascii_whitespace(&buffered).is_empty() {
-        line_count = line_count.saturating_add(1);
+    match cut {
+        // Cut short after records that met the HTTP target counted one per
+        // record: before URLs were counted once, the lookup returned with
+        // them there, so they (and any read since) stay its answer rather
+        // than becoming an error. What came after the last whole line is
+        // dropped.
+        Some(err) if record_target_met => {
+            tracing::info!(
+                phase = "delegated_routing_stream_cut",
+                provider_count = providers.len(),
+                line_count,
+                error = %err
+            );
+        }
+        // Any other cut is an error, as before, so the callers' fallbacks
+        // (the other routers, the DHT, the retry on an empty answer) run.
+        Some(err) => return Err(err),
+        None => match append_provider_response_line(&buffered, &mut providers) {
+            Ok(()) => {
+                if !trim_ascii_whitespace(&buffered).is_empty() {
+                    line_count = line_count.saturating_add(1);
+                }
+            }
+            Err(err) if record_target_met => {
+                tracing::info!(
+                    phase = "delegated_routing_stream_cut",
+                    provider_count = providers.len(),
+                    line_count,
+                    error = %err
+                );
+            }
+            Err(err) => return Err(err),
+        },
     }
     if first_http_provider_elapsed.is_none() && dialable_http_url_count(&providers, policy) > 0 {
         first_http_provider_elapsed = Some(started.elapsed());
@@ -2722,6 +2790,241 @@ mod tests {
             .any(|provider| provider.id.as_deref() == Some("late-peer")));
         task.abort();
         let _ = task.await;
+    }
+
+    /// Records that share one HTTP URL count once toward the streaming
+    /// target: three peer IDs announcing one gateway don't end the lookup
+    /// before a fourth provider's URL arrives (freedom-core #767: three
+    /// records on one refused gateway hid a working fourth).
+    #[tokio::test]
+    async fn streamed_records_on_one_http_url_count_once_toward_the_target() {
+        let cid = "bafybeiaql2jo3fu5b7c4lmpoi5drh5sam7yt652shwdgwbky4o7uw33u2u"
+            .parse::<Cid>()
+            .unwrap();
+        let shared = |index: usize| {
+            format!(r#"{{"ID":"peer-{index}","Addrs":["/dns4/shared.example/tcp/443/tls/http"]}}"#)
+        };
+        let fast_head = (0..STREAMING_DELEGATED_HTTP_PROVIDER_TARGET)
+            .map(shared)
+            .chain([
+                r#"{"ID":"other-peer","Addrs":["/dns4/other.example/tcp/443/tls/http"]}"#.into(),
+            ])
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+        let slow_tail = r#"{"ID":"late-peer","Addrs":["/dns4/late.example/tcp/443/tls/http"]}"#;
+        let (endpoint, task) =
+            spawn_streaming_delegated_response(fast_head, slow_tail.into(), Duration::from_secs(2))
+                .await;
+
+        let providers = tokio::time::timeout(
+            Duration::from_millis(1_000),
+            DelegatedRoutingClient::new(endpoint).providers(&cid),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+        let urls = providers
+            .iter()
+            .flat_map(|provider| provider.http_urls.iter().map(Url::as_str))
+            .collect::<Vec<_>>();
+        assert!(urls.contains(&"https://other.example/"), "{urls:?}");
+        assert_eq!(
+            providers.len(),
+            STREAMING_DELEGATED_HTTP_PROVIDER_TARGET + 1,
+            "the first HTTP provider's grace ends the lookup, not the late tail"
+        );
+        assert_eq!(
+            dialable_http_url_count(&providers, &DialPolicy::legacy()),
+            2
+        );
+        task.abort();
+        let _ = task.await;
+    }
+
+    /// A delegated router whose chunked answer gives `chunks`, one HTTP chunk
+    /// each, then `tail` as is, all in one write; the connection then stays
+    /// open. A malformed `tail` fails the client's body stream on the read
+    /// after the chunks, before any timer of the lookup's can fire.
+    async fn spawn_chunked_delegated_response(chunks: Vec<String>, tail: &'static str) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = vec![0u8; 4096];
+            let _ = tokio::io::AsyncReadExt::read(&mut stream, &mut request).await;
+            let mut response = String::from(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/x-ndjson\r\ntransfer-encoding: chunked\r\n\r\n",
+            );
+            for chunk in chunks {
+                response.push_str(&format!("{:x}\r\n{chunk}\r\n", chunk.len()));
+            }
+            response.push_str(tail);
+            tokio::io::AsyncWriteExt::write_all(&mut stream, response.as_bytes())
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        });
+        format!("http://{addr}/routing/v1")
+    }
+
+    async fn spawn_cut_delegated_response(lines: String) -> String {
+        spawn_chunked_delegated_response(vec![lines], "zz\r\n").await
+    }
+
+    async fn streamed_lookup(
+        endpoint: String,
+        max_bytes: usize,
+    ) -> Result<LimitedProviderResponse> {
+        let response = reqwest::get(format!("{endpoint}/providers/test"))
+            .await
+            .unwrap();
+        tokio::time::timeout(
+            Duration::from_millis(1_000),
+            limited_response_providers(response, max_bytes, &DialPolicy::legacy()),
+        )
+        .await
+        .unwrap()
+    }
+
+    fn records_on_one_url(count: usize, prefix: &str) -> String {
+        (0..count)
+            .map(|index| {
+                format!(
+                    "{{\"ID\":\"{prefix}-{index}\",\"Addrs\":[\"/dns4/shared.example/tcp/443/tls/http\"]}}\n"
+                )
+            })
+            .collect()
+    }
+
+    /// A stream cut short after records that, one per record, meet the HTTP
+    /// target keeps them: the lookup returned with them there before URLs
+    /// were counted once (Codex's round 1 on #97). Cut short before that,
+    /// it is still an error (round 2).
+    #[tokio::test]
+    async fn a_stream_cut_short_keeps_its_records_only_where_they_met_the_old_target() {
+        let cut = |count| async move {
+            streamed_lookup(
+                spawn_cut_delegated_response(records_on_one_url(count, "peer")).await,
+                MAX_DELEGATED_ROUTING_RESPONSE_BYTES,
+            )
+            .await
+        };
+
+        let kept = cut(STREAMING_DELEGATED_HTTP_PROVIDER_TARGET).await.unwrap();
+        assert_eq!(
+            kept.providers.len(),
+            STREAMING_DELEGATED_HTTP_PROVIDER_TARGET
+        );
+        assert_eq!(
+            kept.stats.line_count,
+            STREAMING_DELEGATED_HTTP_PROVIDER_TARGET
+        );
+        assert!(!kept.stats.target_returned_early);
+
+        let short = cut(STREAMING_DELEGATED_HTTP_PROVIDER_TARGET - 1).await;
+        assert!(matches!(short, Err(RoutingError::Http(_))), "{short:?}");
+    }
+
+    /// The other ways a stream ends early, after records that met the HTTP
+    /// target one per record: a line that doesn't parse, and the size cap.
+    /// Before URLs were counted once the lookup returned before reading
+    /// either, so the records stay its answer. Short of that target, both
+    /// are still errors (Codex's round 3 on #97).
+    #[tokio::test]
+    async fn a_bad_line_or_the_size_cap_after_the_old_target_keeps_the_records() {
+        let target = STREAMING_DELEGATED_HTTP_PROVIDER_TARGET;
+        let bad_line = |count| {
+            let mut lines = records_on_one_url(count, "peer");
+            lines.push_str("{not json\n");
+            lines
+        };
+
+        let kept = streamed_lookup(
+            spawn_chunked_delegated_response(vec![bad_line(target)], "0\r\n\r\n").await,
+            MAX_DELEGATED_ROUTING_RESPONSE_BYTES,
+        )
+        .await
+        .unwrap();
+        assert_eq!(kept.providers.len(), target);
+        let short = streamed_lookup(
+            spawn_chunked_delegated_response(vec![bad_line(target - 1)], "0\r\n\r\n").await,
+            MAX_DELEGATED_ROUTING_RESPONSE_BYTES,
+        )
+        .await;
+        assert!(
+            matches!(short, Err(RoutingError::InvalidResponse(_))),
+            "{short:?}"
+        );
+
+        let over_the_cap = |count| {
+            let head = records_on_one_url(count, "peer");
+            let cap = head.len() + 16;
+            (vec![head, "x".repeat(64)], cap)
+        };
+        let (chunks, cap) = over_the_cap(target);
+        let kept = streamed_lookup(
+            spawn_chunked_delegated_response(chunks, "0\r\n\r\n").await,
+            cap,
+        )
+        .await
+        .unwrap();
+        assert_eq!(kept.providers.len(), target);
+        let (chunks, cap) = over_the_cap(target - 1);
+        let short = streamed_lookup(
+            spawn_chunked_delegated_response(chunks, "0\r\n\r\n").await,
+            cap,
+        )
+        .await;
+        assert!(
+            matches!(&short, Err(RoutingError::InvalidResponse(message)) if message.contains("exceeded")),
+            "{short:?}"
+        );
+    }
+
+    /// Two routers: the first answers two peer IDs on one URL, then its
+    /// stream breaks; the second answers later with another provider. The
+    /// broken answer stays an error, so the merge waits for the second
+    /// router rather than ending on the first's two IDs (Codex's round 2 on
+    /// #97).
+    #[tokio::test]
+    async fn a_cut_answer_short_of_the_target_leaves_the_other_router_to_answer() {
+        let cid = "bafybeiaql2jo3fu5b7c4lmpoi5drh5sam7yt652shwdgwbky4o7uw33u2u"
+            .parse::<Cid>()
+            .unwrap();
+        let cut = spawn_cut_delegated_response(records_on_one_url(2, "cut")).await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = vec![0u8; 4096];
+            let _ = tokio::io::AsyncReadExt::read(&mut stream, &mut request).await;
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let body =
+                "{\"ID\":\"late-peer\",\"Addrs\":[\"/dns4/late.example/tcp/443/tls/http\"]}\n";
+            let response = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/x-ndjson\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            tokio::io::AsyncWriteExt::write_all(&mut stream, response.as_bytes())
+                .await
+                .unwrap();
+        });
+        let late = format!("http://{addr}/routing/v1");
+
+        let providers = tokio::time::timeout(
+            Duration::from_secs(5),
+            DelegatedRoutingClient::with_endpoints([cut, late]).providers(&cid),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let ids = providers
+            .iter()
+            .filter_map(|provider| provider.id.as_deref())
+            .collect::<Vec<_>>();
+        assert_eq!(ids, ["late-peer"]);
     }
 
     #[tokio::test]
