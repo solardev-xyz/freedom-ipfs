@@ -1228,12 +1228,17 @@ fn policy_admits(addr: &str, policy: &DialPolicy) -> bool {
         || Multiaddr::from_str(addr).is_ok_and(|addr| policy.check_now(&addr).is_ok())
 }
 
-/// The providers' HTTP base URLs the policy admits, as retrieval will try
-/// them.
+/// The distinct HTTP base URLs of the providers that the policy admits, as
+/// retrieval will try them. Records that share a URL count once: several
+/// peer IDs announcing one gateway are one place to fetch from, and if they
+/// met the streaming target together, the lookup would end before another
+/// provider's URL arrived, leaving retrieval only the one gateway to try.
 fn dialable_http_url_count(providers: &[Provider], policy: &DialPolicy) -> usize {
     providers
         .iter()
         .flat_map(|provider| provider.http_urls.iter())
+        .collect::<HashSet<_>>()
+        .into_iter()
         .filter(|url| policy.check_url_now(url).is_ok())
         .count()
 }
@@ -2720,6 +2725,57 @@ mod tests {
         assert!(!providers
             .iter()
             .any(|provider| provider.id.as_deref() == Some("late-peer")));
+        task.abort();
+        let _ = task.await;
+    }
+
+    /// Records that share one HTTP URL count once toward the streaming
+    /// target: three peer IDs announcing one gateway don't end the lookup
+    /// before a fourth provider's URL arrives (freedom-core #767: three
+    /// records on one refused gateway hid a working fourth).
+    #[tokio::test]
+    async fn streamed_records_on_one_http_url_count_once_toward_the_target() {
+        let cid = "bafybeiaql2jo3fu5b7c4lmpoi5drh5sam7yt652shwdgwbky4o7uw33u2u"
+            .parse::<Cid>()
+            .unwrap();
+        let shared = |index: usize| {
+            format!(r#"{{"ID":"peer-{index}","Addrs":["/dns4/shared.example/tcp/443/tls/http"]}}"#)
+        };
+        let fast_head = (0..STREAMING_DELEGATED_HTTP_PROVIDER_TARGET)
+            .map(shared)
+            .chain([
+                r#"{"ID":"other-peer","Addrs":["/dns4/other.example/tcp/443/tls/http"]}"#.into(),
+            ])
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+        let slow_tail = r#"{"ID":"late-peer","Addrs":["/dns4/late.example/tcp/443/tls/http"]}"#;
+        let (endpoint, task) =
+            spawn_streaming_delegated_response(fast_head, slow_tail.into(), Duration::from_secs(2))
+                .await;
+
+        let providers = tokio::time::timeout(
+            Duration::from_millis(1_000),
+            DelegatedRoutingClient::new(endpoint).providers(&cid),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+        let urls = providers
+            .iter()
+            .flat_map(|provider| provider.http_urls.iter().map(Url::as_str))
+            .collect::<Vec<_>>();
+        assert!(urls.contains(&"https://other.example/"), "{urls:?}");
+        assert_eq!(
+            providers.len(),
+            STREAMING_DELEGATED_HTTP_PROVIDER_TARGET + 1,
+            "the first HTTP provider's grace ends the lookup, not the late tail"
+        );
+        assert_eq!(
+            dialable_http_url_count(&providers, &DialPolicy::legacy()),
+            2
+        );
         task.abort();
         let _ = task.await;
     }
