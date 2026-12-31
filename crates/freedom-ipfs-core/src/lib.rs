@@ -152,6 +152,15 @@ pub fn block_data_range(bytes: &[u8], start: u64, end: u64) -> Vec<u8> {
     bytes[start..=end].to_vec()
 }
 
+/// The bytes of the block an identity CID names (multihash code 0x00): the
+/// CID's own digest. They need no verifying, and no store, cache or network
+/// to hold them, so a node answers them from the CID and asks no one for
+/// them, as boxo's `idstore` does. They are at most 64 bytes, a CID's
+/// largest digest. `None` for any other CID.
+pub fn identity_block_data(cid: &Cid) -> Option<&[u8]> {
+    (cid.hash().code() == HASH_IDENTITY).then(|| cid.hash().digest())
+}
+
 pub fn verify_block(cid: &Cid, data: &[u8]) -> Result<()> {
     if data.len() > DEFAULT_MAX_BLOCK_SIZE {
         return Err(CoreError::BlockTooLarge {

@@ -1424,7 +1424,37 @@ async fn limited_response_providers_with_direct_bitswap_target(
         let Some(chunk) = chunk else {
             break;
         };
-        let chunk = chunk?;
+        let chunk = match chunk {
+            Ok(chunk) => chunk,
+            // A transport error ends the response, not the records it gave
+            // before it: once there are some, they are the lookup's answer,
+            // as at the first HTTP provider's grace. The line it cut short
+            // is dropped.
+            Err(err) if !providers.is_empty() => {
+                tracing::info!(
+                    phase = "delegated_routing_stream_error",
+                    provider_count = providers.len(),
+                    line_count,
+                    error = %err
+                );
+                let direct_bitswap_target_met = direct_bitswap_target_elapsed.is_some();
+                let providers = limit_delegated_providers(providers);
+                return Ok(LimitedProviderResponse {
+                    stats: DelegatedResponseStats {
+                        bytes_read,
+                        line_count,
+                        first_chunk_elapsed,
+                        first_http_provider_elapsed,
+                        target_met_elapsed: direct_bitswap_target_elapsed,
+                        target_kind: direct_bitswap_target_met.then_some("direct_bitswap"),
+                        target_returned_early: false,
+                        http_provider_count: http_provider_url_count(&providers),
+                    },
+                    providers,
+                });
+            }
+            Err(err) => return Err(err.into()),
+        };
         first_chunk_elapsed.get_or_insert_with(|| started.elapsed());
         bytes_read = bytes_read.saturating_add(chunk.len());
         if bytes_read > max_bytes {
@@ -2778,6 +2808,78 @@ mod tests {
         );
         task.abort();
         let _ = task.await;
+    }
+
+    /// A transport error mid-stream keeps the records that came before it:
+    /// three complete records on one URL, then a connection that ends short
+    /// of its declared length, are still the lookup's answer. One that ends
+    /// before any record is still an error.
+    #[tokio::test]
+    async fn a_stream_cut_short_keeps_the_records_it_gave() {
+        async fn cut_short(head: String) -> String {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = vec![0u8; 4096];
+                let _ = tokio::io::AsyncReadExt::read(&mut stream, &mut request).await;
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/x-ndjson\r\ncontent-length: 100000\r\n\r\n{head}{{\"ID\":\"cut-"
+                );
+                tokio::io::AsyncWriteExt::write_all(&mut stream, response.as_bytes())
+                    .await
+                    .unwrap();
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            });
+            format!("http://{addr}")
+        }
+        let shared = (0..STREAMING_DELEGATED_HTTP_PROVIDER_TARGET)
+            .map(|index| {
+                format!(
+                    "{{\"ID\":\"peer-{index}\",\"Addrs\":[\"/dns4/shared.example/tcp/443/tls/http\"]}}\n"
+                )
+            })
+            .collect::<String>();
+
+        let endpoint = cut_short(shared).await;
+        let response = reqwest::get(format!("{endpoint}/providers/test"))
+            .await
+            .unwrap();
+        let response = tokio::time::timeout(
+            Duration::from_millis(1_000),
+            limited_response_providers(
+                response,
+                MAX_DELEGATED_ROUTING_RESPONSE_BYTES,
+                &DialPolicy::legacy(),
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            response.providers.len(),
+            STREAMING_DELEGATED_HTTP_PROVIDER_TARGET
+        );
+        assert_eq!(
+            response.stats.line_count,
+            STREAMING_DELEGATED_HTTP_PROVIDER_TARGET
+        );
+
+        let endpoint = cut_short(String::new()).await;
+        let response = reqwest::get(format!("{endpoint}/providers/test"))
+            .await
+            .unwrap();
+        let result = tokio::time::timeout(
+            Duration::from_millis(1_000),
+            limited_response_providers(
+                response,
+                MAX_DELEGATED_ROUTING_RESPONSE_BYTES,
+                &DialPolicy::legacy(),
+            ),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(result, Err(RoutingError::Http(_))), "{result:?}");
     }
 
     #[tokio::test]

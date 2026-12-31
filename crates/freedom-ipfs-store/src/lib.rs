@@ -1,8 +1,8 @@
 use cid::Cid;
 use freedom_ipfs_core::{
-    block_data_range, btree_map_bytes, encode_car_v1, parse_car_v1, verify_block, Block,
-    BlockProvider, CarBlock, ChargedBytes, CoreError, FixedPool, HeldBytes, PoolShare, Reservation,
-    Result as CoreResult, HASH_IDENTITY,
+    block_data_range, btree_map_bytes, encode_car_v1, identity_block_data, parse_car_v1,
+    verify_block, Block, BlockProvider, CarBlock, ChargedBytes, CoreError, FixedPool, HeldBytes,
+    PoolShare, Reservation, Result as CoreResult,
 };
 use parking_lot::Mutex;
 use rusqlite::{params, Connection, ErrorCode, OptionalExtension};
@@ -515,7 +515,7 @@ impl SqliteBlockStore {
     fn put_verified_block(&self, cid: &Cid, data: &[u8], hot_data: HotInput<'_>) -> Result<()> {
         verify_block(cid, data)?;
         // An identity CID's block is answered from the CID itself
-        // ([`identity_block_data`]): storing it would only take room.
+        // (`identity_block_data`): storing it would only take room.
         if identity_block_data(cid).is_some() {
             return Ok(());
         }
@@ -585,8 +585,9 @@ impl SqliteBlockStore {
 
     /// The block `cid` names, if the store holds it. An identity CID's
     /// block is always there: its bytes are the CID's own digest
-    /// ([`identity_block_data`]), read from neither the database nor the
-    /// hot cache.
+    /// ([`freedom_ipfs_core::identity_block_data`]), read from neither the
+    /// database nor the hot cache, so no reader that reads the store first
+    /// asks a router or a provider for them.
     pub fn get(&self, cid: &Cid) -> Result<Option<Block>> {
         if let Some(data) = identity_block_data(cid) {
             return Ok(Some(Block::unchecked(*cid, data.to_vec())));
@@ -1123,17 +1124,6 @@ impl BlockProvider for SqliteBlockStore {
     }
 }
 
-/// The bytes of the block an identity CID names (multihash code 0x00): the
-/// CID's own digest, so no store, cache or network needs to hold them. As
-/// boxo's `idstore` does, the store answers them for every reader, which
-/// keeps a node from asking routers and providers for bytes the request
-/// already carries. The bytes need no verifying (they are the digest), and
-/// they are at most 64 bytes, a CID's largest digest. `None` for any other
-/// CID.
-fn identity_block_data(cid: &Cid) -> Option<&[u8]> {
-    (cid.hash().code() == HASH_IDENTITY).then(|| cid.hash().digest())
-}
-
 /// A store error as the block provider reports it: out of memory stays its
 /// own kind ([`CoreError::OutOfMemory`]); anything else is a
 /// [`CoreError::Storage`], with the error's text.
@@ -1599,7 +1589,7 @@ impl VerifiedHotCache {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use freedom_ipfs_core::{cid_from_data, CODEC_DAG_PB, CODEC_RAW};
+    use freedom_ipfs_core::{cid_from_data, CODEC_DAG_PB, CODEC_RAW, HASH_IDENTITY};
 
     fn pragma(store: &SqliteBlockStore, name: &str) -> i64 {
         store
