@@ -2,7 +2,7 @@ use cid::Cid;
 use freedom_ipfs_core::{
     block_data_range, btree_map_bytes, encode_car_v1, parse_car_v1, verify_block, Block,
     BlockProvider, CarBlock, ChargedBytes, CoreError, FixedPool, HeldBytes, PoolShare, Reservation,
-    Result as CoreResult,
+    Result as CoreResult, HASH_IDENTITY,
 };
 use parking_lot::Mutex;
 use rusqlite::{params, Connection, ErrorCode, OptionalExtension};
@@ -514,6 +514,11 @@ impl SqliteBlockStore {
 
     fn put_verified_block(&self, cid: &Cid, data: &[u8], hot_data: HotInput<'_>) -> Result<()> {
         verify_block(cid, data)?;
+        // An identity CID's block is answered from the CID itself
+        // ([`identity_block_data`]): storing it would only take room.
+        if identity_block_data(cid).is_some() {
+            return Ok(());
+        }
         let cid_bytes = block_key(cid);
         let now = now_secs();
         let stored = cached_unless_full(self.conn.lock().execute(
@@ -578,7 +583,14 @@ impl SqliteBlockStore {
         self.hot.lock().pool.used() as u64
     }
 
+    /// The block `cid` names, if the store holds it. An identity CID's
+    /// block is always there: its bytes are the CID's own digest
+    /// ([`identity_block_data`]), read from neither the database nor the
+    /// hot cache.
     pub fn get(&self, cid: &Cid) -> Result<Option<Block>> {
+        if let Some(data) = identity_block_data(cid) {
+            return Ok(Some(Block::unchecked(*cid, data.to_vec())));
+        }
         let cid_bytes = block_key(cid);
         let now = now_secs();
         // The hot cache's guard ends with this statement, before
@@ -615,7 +627,12 @@ impl SqliteBlockStore {
         }
     }
 
+    /// Bytes `start..=end` of the block `cid` names, if the store holds it;
+    /// an identity CID's, as [`SqliteBlockStore::get`] answers it.
     pub fn get_range(&self, cid: &Cid, start: u64, end: u64) -> Result<Option<Vec<u8>>> {
+        if let Some(data) = identity_block_data(cid) {
+            return Ok(Some(block_data_range(data, start, end)));
+        }
         let cid_bytes = block_key(cid);
         let now = now_secs();
         // As in `get`: the hot cache's guard ends here, before `touch_at`
@@ -1104,6 +1121,17 @@ impl BlockProvider for SqliteBlockStore {
     fn release_block(&self, cid: &Cid) {
         self.release_cid_bytes(&block_key(cid));
     }
+}
+
+/// The bytes of the block an identity CID names (multihash code 0x00): the
+/// CID's own digest, so no store, cache or network needs to hold them. As
+/// boxo's `idstore` does, the store answers them for every reader, which
+/// keeps a node from asking routers and providers for bytes the request
+/// already carries. The bytes need no verifying (they are the digest), and
+/// they are at most 64 bytes, a CID's largest digest. `None` for any other
+/// CID.
+fn identity_block_data(cid: &Cid) -> Option<&[u8]> {
+    (cid.hash().code() == HASH_IDENTITY).then(|| cid.hash().digest())
 }
 
 /// A store error as the block provider reports it: out of memory stays its
@@ -2441,6 +2469,63 @@ mod tests {
             StoreError::Core(CoreError::HashMismatch { .. })
         ));
         assert!(!store.hot.lock().entries.contains_key(&cid_bytes));
+    }
+
+    /// An identity CID's block is the CID's own digest: every read finds it
+    /// without a put, from neither the database nor the hot cache, and a
+    /// put stores nothing (one whose bytes don't match is still refused).
+    #[test]
+    fn identity_cids_are_answered_from_the_cid() {
+        let identity = |codec: u64, data: &[u8]| {
+            Cid::new_v1(
+                codec,
+                cid::multihash::Multihash::<64>::wrap(HASH_IDENTITY, data).unwrap(),
+            )
+        };
+        let store = SqliteBlockStore::in_memory(1024 * 1024).unwrap();
+        let empty: Cid = "bafkqaaa".parse().unwrap();
+        assert_eq!(empty, identity(CODEC_RAW, b""));
+        let hello = identity(CODEC_RAW, b"hello, identity");
+        let node = identity(CODEC_DAG_PB, b"\x0a\x02\x08\x01");
+
+        for (cid, data) in [
+            (empty, &b""[..]),
+            (hello, b"hello, identity"),
+            (node, b"\x0a\x02\x08\x01"),
+        ] {
+            let block = store
+                .get(&cid)
+                .unwrap()
+                .expect("an identity block is there");
+            assert_eq!(block.cid(), &cid);
+            assert_eq!(block.data(), data);
+            assert_eq!(
+                store.get_block(&cid).unwrap().unwrap().data(),
+                data,
+                "as the block provider reads it"
+            );
+        }
+        assert_eq!(
+            store.get_range(&hello, 7, 14).unwrap().unwrap(),
+            b"identity"
+        );
+        assert_eq!(store.get_range(&empty, 0, 0).unwrap().unwrap(), b"");
+        assert!(store.hot.lock().entries.is_empty());
+
+        store.put_block(&hello, b"hello, identity").unwrap();
+        store
+            .import_car(&encode_car_v1(&[CarBlock {
+                cid: node,
+                data: b"\x0a\x02\x08\x01".to_vec(),
+            }]))
+            .unwrap();
+        assert_eq!(store.block_count().unwrap(), 0);
+        assert_eq!(store.total_bytes().unwrap(), 0);
+        assert!(store.hot.lock().entries.is_empty());
+        assert!(matches!(
+            store.put_block(&hello, b"not these bytes"),
+            Err(StoreError::Core(CoreError::HashMismatch { .. }))
+        ));
     }
 
     #[test]
